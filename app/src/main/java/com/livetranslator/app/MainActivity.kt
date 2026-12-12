@@ -1,7 +1,12 @@
 package com.livetranslator.app
 
+import android.Manifest
 import android.app.Activity
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Build
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -10,6 +15,9 @@ import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Button
+import android.os.Handler
+import android.os.Looper
 
 class MainActivity : Activity() {
 
@@ -19,6 +27,35 @@ class MainActivity : Activity() {
     private val orange = Color.rgb(255, 157, 36)
     private val white = Color.WHITE
     private val muted = Color.rgb(165, 184, 207)
+
+    private lateinit var statusText: TextView
+    private lateinit var levelText: TextView
+    private lateinit var startButton: Button
+    private lateinit var stopButton: Button
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val REQUEST_CAPTURE = 200
+
+    private val refresh = object : Runnable {
+        override fun run() {
+            val prefs = getSharedPreferences(
+                AudioCaptureService.PREFS,
+                MODE_PRIVATE
+            )
+
+            statusText.text = prefs.getString(
+                AudioCaptureService.KEY_STATUS,
+                "SIAP"
+            )
+
+            levelText.text = "Level Audio: ${
+                prefs.getInt(AudioCaptureService.KEY_LEVEL, 0)
+            }%"
+
+            handler.postDelayed(this, 500)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,75 +97,187 @@ class MainActivity : Activity() {
 
         brand.addView(label("LIVE TRANSLATOR", 19f, white, true))
         brand.addView(label("GLOBAL TALK", 11f, muted, true))
-
         header.addView(brand)
         content.addView(header)
 
-        content.addView(space(34))
+        content.addView(space(30))
         content.addView(label("PENERJEMAH VIDEO", 12f, blue, true))
         content.addView(space(7))
         content.addView(label("Pahami dunia", 30f, white, true))
         content.addView(label("tanpa batas bahasa.", 30f, white, true))
         content.addView(space(12))
         content.addView(label(
-            "Dengarkan, terjemahkan, dan pahami percakapan dari berbagai bahasa.",
+            "Tangkap suara video dan persiapkan terjemahan langsung dalam bahasa Indonesia.",
             14f, muted, false
         ))
 
-        content.addView(space(28))
+        content.addView(space(25))
 
         val statusCard = card()
+        statusCard.addView(label("STATUS AUDIO CAPTURE", 12f, muted, true))
+        statusCard.addView(space(12))
 
-        statusCard.addView(label("STATUS MESIN PENERJEMAH", 12f, muted, true))
-        statusCard.addView(space(13))
-        statusCard.addView(label("SEDANG DIPERSIAPKAN", 20f, orange, true))
-        statusCard.addView(space(8))
-        statusCard.addView(label(
-            "Fitur penerjemahan audio sedang dalam tahap pengembangan.",
-            13f, muted, false
-        ))
+        statusText = label("SIAP", 20f, orange, true)
+        statusCard.addView(statusText)
+
+        statusCard.addView(space(12))
+        levelText = label("Level Audio: 0%", 14f, white, true)
+        statusCard.addView(levelText)
 
         content.addView(statusCard)
 
-        content.addView(space(27))
-        content.addView(label("FITUR UTAMA", 15f, white, true))
-        content.addView(space(13))
+        content.addView(space(18))
 
-        content.addView(feature(
-            "01",
-            "Audio Capture",
-            "Menangkap suara video dari aplikasi yang mendukung."
-        ))
+        startButton = button("MULAI MENANGKAP AUDIO", blue)
+        startButton.setOnClickListener {
+            requestAudioCapture()
+        }
 
-        content.addView(space(10))
-
-        content.addView(feature(
-            "02",
-            "Floating Subtitle",
-            "Menampilkan terjemahan langsung di atas video."
-        ))
-
-        content.addView(space(10))
-
-        content.addView(feature(
-            "03",
-            "Voice Translation",
-            "Membacakan hasil terjemahan dalam bahasa Indonesia."
-        ))
-
-        content.addView(space(28))
-
-        val note = label(
-            "LIVE TRANSLATOR  •  GLOBAL TALK\nDibuat untuk membantu memahami dunia.",
-            12f, muted, false
+        content.addView(
+            startButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(54)
+            )
         )
-        note.gravity = Gravity.CENTER
-        content.addView(note)
+
+        content.addView(space(10))
+
+        stopButton = button("BERHENTI", Color.rgb(160, 55, 65))
+        stopButton.setOnClickListener {
+            stopCapture()
+        }
+
+        content.addView(
+            stopButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(50)
+            )
+        )
+
+        content.addView(space(25))
+        content.addView(label("FITUR PENERJEMAH", 15f, white, true))
+        content.addView(space(12))
+
+        content.addView(feature("01", "Audio Capture", "Menangkap audio aplikasi yang mengizinkan playback capture."))
+        content.addView(space(9))
+        content.addView(feature("02", "Speech Recognition", "Tahap berikutnya: mengenali ucapan dan bahasa."))
+        content.addView(space(9))
+        content.addView(feature("03", "Translation & Subtitle", "Tahap berikutnya: menerjemahkan dan menampilkan subtitle."))
+
+        content.addView(space(30))
+
+        val footer = label(
+            "Dibuat : Tumpal TTambunan",
+            12f,
+            muted,
+            true
+        )
+
+        footer.gravity = Gravity.CENTER
+        footer.setPadding(0, dp(10), 0, dp(10))
+        content.addView(footer)
 
         scroll.addView(content)
         root.addView(scroll)
-
         setContentView(root)
+
+        handler.post(refresh)
+    }
+
+    private fun requestAudioCapture() {
+        if (Build.VERSION.SDK_INT < 29) {
+            statusText.text = "MEMERLUKAN ANDROID 10+"
+            return
+        }
+
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.RECORD_AUDIO),
+                100
+            )
+            return
+        }
+
+        val manager = getSystemService(
+            MEDIA_PROJECTION_SERVICE
+        ) as MediaProjectionManager
+
+        startActivityForResult(
+            manager.createScreenCaptureIntent(),
+            REQUEST_CAPTURE
+        )
+    }
+
+    @Deprecated("Use platform activity result callback")
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ) {
+        super.onActivityResult(requestCode, resultCode, data)
+
+        if (requestCode != REQUEST_CAPTURE) return
+
+        if (resultCode == RESULT_OK && data != null) {
+            val serviceIntent = Intent(
+                this,
+                AudioCaptureService::class.java
+            ).apply {
+                action = AudioCaptureService.ACTION_START
+                putExtra(
+                    AudioCaptureService.EXTRA_RESULT_CODE,
+                    resultCode
+                )
+                putExtra(
+                    AudioCaptureService.EXTRA_DATA,
+                    data
+                )
+            }
+
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+
+            statusText.text = "MEMULAI AUDIO CAPTURE"
+        } else {
+            statusText.text = "IZIN AUDIO DIBATALKAN"
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(
+            requestCode,
+            permissions,
+            grantResults
+        )
+
+        if (requestCode == 100 &&
+            grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            requestAudioCapture()
+        } else {
+            statusText.text = "IZIN MIKROFON DITOLAK"
+        }
+    }
+
+    private fun stopCapture() {
+        val intent = Intent(this, AudioCaptureService::class.java).apply {
+            action = AudioCaptureService.ACTION_STOP
+        }
+
+        startService(intent)
+        statusText.text = "MENGHENTIKAN AUDIO"
     }
 
     private fun feature(
@@ -164,7 +313,9 @@ class MainActivity : Activity() {
         texts.addView(label(description, 12f, muted, false))
 
         row.addView(texts, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            0,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            1f
         ))
 
         box.addView(row)
@@ -176,6 +327,16 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(18))
             background = rounded(cardBg, 20)
+        }
+    }
+
+    private fun button(textValue: String, color: Int): Button {
+        return Button(this).apply {
+            text = textValue
+            textSize = 13f
+            isAllCaps = false
+            setTextColor(white)
+            background = rounded(color, 16)
         }
     }
 
@@ -208,5 +369,10 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int {
         return (value * resources.displayMetrics.density).toInt()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(refresh)
+        super.onDestroy()
     }
 }
