@@ -2,7 +2,11 @@
   "name": "live-translator-backend",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "description": "Cloudflare Workers AI backend for LIVE TRANSLATOR",
+  "scripts": {
+    "test": "node --test cloudflare/worker.test.js"
+  },
   "devDependencies": {
     "wrangler": "^4.0.0"
   }

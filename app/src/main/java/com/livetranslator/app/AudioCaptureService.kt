@@ -17,9 +17,27 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
-import kotlin.math.sqrt
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.sqrt
+
+private class WorkerHttpException(
+    val statusCode: Int,
+    message: String
+) : Exception(message)
 
 class AudioCaptureService : Service() {
 
@@ -37,6 +55,17 @@ class AudioCaptureService : Service() {
         private const val CHANNEL_ID = "live_translator_capture"
         private const val NOTIFICATION_ID = 1001
         private const val TAG = "LiveTranslatorAudio"
+
+        private const val SAMPLE_RATE = 16000
+        private const val CHANNEL_COUNT = 2
+        private const val CHUNK_SECONDS = 5
+        private const val CHUNK_SAMPLES =
+            SAMPLE_RATE * CHANNEL_COUNT * CHUNK_SECONDS
+
+        private const val MIN_AUDIO_RMS = 250.0
+        private const val MAX_RESPONSE_SIZE = 1024 * 1024
+        private const val MAX_PENDING_TTS = 3
+        private const val MAX_UPLOAD_RETRIES = 2
     }
 
     private var projection: MediaProjection? = null
@@ -44,7 +73,119 @@ class AudioCaptureService : Service() {
     private var captureThread: Thread? = null
 
     private val running = AtomicBoolean(false)
+
+    // Status untuk menyelesaikan antrean ketika STOP normal.
+    private val acceptingUploads = AtomicBoolean(false)
+    private val gracefulStopRequested = AtomicBoolean(false)
+    private val gracefulFinalizationStarted = AtomicBoolean(false)
+    private val gracefulShutdownCompleted = AtomicBoolean(false)
+
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Satu upload aktif dan maksimal dua belas potongan menunggu.
+    // Batas antrean menjaga penggunaan RAM tetap terkendali.
+    private val uploadExecutor = ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue<Runnable>(12),
+        ThreadPoolExecutor.AbortPolicy()
+    )
+
+    private val connectionLock = Any()
+    private var activeConnection: HttpURLConnection? = null
+
+    private var textToSpeech: TextToSpeech? = null
+    private var ttsReady = false
+    private var lastSpokenText = ""
+
+    // Seluruh variabel antrean TTS hanya diakses dari main thread.
+    private val pendingTtsTexts = ArrayDeque<String>()
+    private var ttsOutstandingCount = 0
+    private var activeTtsUtteranceId: String? = null
+
+    override fun onCreate() {
+        super.onCreate()
+
+        textToSpeech = TextToSpeech(this) { result ->
+            mainHandler.post {
+                if (gracefulShutdownCompleted.get()) {
+                    return@post
+                }
+
+                if (result == TextToSpeech.SUCCESS) {
+                    val ttsAudioAttributes = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+
+                    val audioAttributesResult =
+                        textToSpeech?.setAudioAttributes(ttsAudioAttributes)
+
+                    if (audioAttributesResult != TextToSpeech.SUCCESS) {
+                        Log.w(TAG, "Pengaturan AudioAttributes TTS tidak berhasil")
+                    }
+
+                    val languageResult = textToSpeech?.setLanguage(
+                        Locale("id", "ID")
+                    )
+
+                    ttsReady =
+                        languageResult != TextToSpeech.LANG_MISSING_DATA &&
+                        languageResult != TextToSpeech.LANG_NOT_SUPPORTED
+
+                    textToSpeech?.setOnUtteranceProgressListener(
+                        object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {
+                                Log.d(TAG, "TTS mulai: $utteranceId")
+                            }
+
+                            override fun onDone(utteranceId: String?) {
+                                mainHandler.post {
+                                    completeTtsUtterance(
+                                        utteranceId,
+                                        "TTS selesai"
+                                    )
+                                }
+                            }
+
+                            override fun onError(utteranceId: String?) {
+                                mainHandler.post {
+                                    completeTtsUtterance(
+                                        utteranceId,
+                                        "TTS mengalami error"
+                                    )
+                                }
+                            }
+
+                            override fun onStop(
+                                utteranceId: String?,
+                                interrupted: Boolean
+                            ) {
+                                mainHandler.post {
+                                    completeTtsUtterance(
+                                        utteranceId,
+                                        "TTS dihentikan, interrupted=$interrupted"
+                                    )
+                                }
+                            }
+                        }
+                    )
+
+                    if (!ttsReady) {
+                        Log.w(TAG, "Bahasa Indonesia TTS tidak tersedia")
+                    } else {
+                        Log.i(TAG, "TTS siap")
+                        flushPendingTts()
+                    }
+                } else {
+                    ttsReady = false
+                    Log.e(TAG, "Inisialisasi TTS gagal")
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -57,6 +198,11 @@ class AudioCaptureService : Service() {
         when (intent?.action) {
 
             ACTION_START -> {
+                if (gracefulStopRequested.get()) {
+                    updateStatus("SEDANG MENYELESAIKAN AUDIO")
+                    return START_NOT_STICKY
+                }
+
                 if (running.get()) {
                     updateStatus("AUDIO SUDAH BERJALAN")
                     return START_NOT_STICKY
@@ -97,8 +243,7 @@ class AudioCaptureService : Service() {
             }
 
             ACTION_STOP -> {
-                stopCapture()
-                stopSelf()
+                requestGracefulStop()
             }
 
             else -> {
@@ -124,7 +269,7 @@ class AudioCaptureService : Service() {
 
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("LIVE TRANSLATOR")
-            .setContentText("Audio capture sedang berjalan")
+            .setContentText("Audio diterjemahkan secara langsung")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
@@ -136,10 +281,7 @@ class AudioCaptureService : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             )
         } else {
-            startForeground(
-                NOTIFICATION_ID,
-                notification
-            )
+            startForeground(NOTIFICATION_ID, notification)
         }
     }
 
@@ -166,6 +308,16 @@ class AudioCaptureService : Service() {
                     override fun onStop() {
                         Log.i(TAG, "MediaProjection dihentikan")
 
+                        if (gracefulStopRequested.get()) {
+                            Log.i(TAG, "Callback diabaikan selama graceful shutdown")
+                            return
+                        }
+
+                        if (!running.get()) {
+                            stopSelf()
+                            return
+                        }
+
                         stopCapture(
                             finalStatus = "CAPTURE DIHENTIKAN SISTEM",
                             stopProjection = false
@@ -183,16 +335,14 @@ class AudioCaptureService : Service() {
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .build()
 
-            val sampleRate = 16000
-
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(sampleRate)
+                .setSampleRate(SAMPLE_RATE)
                 .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                 .build()
 
             val minBuffer = AudioRecord.getMinBufferSize(
-                sampleRate,
+                SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
@@ -229,8 +379,13 @@ class AudioCaptureService : Service() {
                 )
             }
 
-            running.set(true)
+            // Siapkan status untuk sesi capture yang baru.
+            acceptingUploads.set(true)
+            gracefulStopRequested.set(false)
+            gracefulFinalizationStarted.set(false)
+            gracefulShutdownCompleted.set(false)
 
+            running.set(true)
             updateStatus("MENANGKAP AUDIO")
 
             captureThread = Thread {
@@ -254,7 +409,11 @@ class AudioCaptureService : Service() {
     }
 
     private fun captureLoop(bufferSamples: Int) {
-        val buffer = ShortArray(bufferSamples)
+        val buffer = ShortArray(bufferSamples.coerceAtLeast(1024))
+
+        val chunkStream = ByteArrayOutputStream()
+        var chunkSampleCount = 0
+        var sumSquares = 0.0
         var errorMessage: String? = null
 
         while (running.get()) {
@@ -268,14 +427,28 @@ class AudioCaptureService : Service() {
                 )
 
                 if (count > 0) {
-                    var sum = 0.0
+                    var localSum = 0.0
 
                     for (i in 0 until count) {
                         val value = buffer[i].toDouble()
-                        sum += value * value
+                        localSum += value * value
                     }
 
-                    val rms = sqrt(sum / count)
+                    sumSquares += localSum
+                    chunkSampleCount += count
+
+                    val bytes = ByteArray(count * 2)
+
+                    for (i in 0 until count) {
+                        val sample = buffer[i].toInt()
+                        bytes[i * 2] = sample.toByte()
+                        bytes[i * 2 + 1] =
+                            (sample shr 8).toByte()
+                    }
+
+                    chunkStream.write(bytes)
+
+                    val rms = sqrt(localSum / count)
 
                     val level = (
                         rms / 32768.0 * 100.0
@@ -287,6 +460,32 @@ class AudioCaptureService : Service() {
                     ).edit()
                         .putInt(KEY_LEVEL, level)
                         .apply()
+
+                    if (chunkSampleCount >= CHUNK_SAMPLES) {
+                        val pcm = chunkStream.toByteArray()
+
+                        val averageRms = sqrt(
+                            sumSquares / chunkSampleCount
+                        )
+
+                        if (averageRms >= MIN_AUDIO_RMS) {
+                            val accepted = submitAudioChunk(pcm)
+
+                            if (!accepted && acceptingUploads.get()) {
+                                Log.e(
+                                    TAG,
+                                    "AUDIO TIDAK TERKIRIM: antrean upload mencapai batas kapasitas"
+                                )
+                                updateStatus("ANTREAN PENUH: AUDIO TIDAK TERKIRIM")
+                            }
+                        } else {
+                            Log.d(TAG, "Potongan audio senyap dilewati")
+                        }
+
+                        chunkStream.reset()
+                        chunkSampleCount = 0
+                        sumSquares = 0.0
+                    }
 
                 } else if (count < 0) {
                     errorMessage = "KESALAHAN AUDIO: $count"
@@ -300,18 +499,714 @@ class AudioCaptureService : Service() {
             }
         }
 
+        // STOP normal: kirim sisa audio sebelum antrean ditutup.
+        if (gracefulStopRequested.get()) {
+            try {
+                if (chunkSampleCount > 0 && chunkStream.size() > 0) {
+                    val pcm = chunkStream.toByteArray()
+                    val averageRms = sqrt(
+                        sumSquares / chunkSampleCount
+                    )
+
+                    if (averageRms >= MIN_AUDIO_RMS) {
+                        Log.i(TAG, "Menunggu kapasitas untuk audio terakhir")
+                        if (submitFinalAudioChunk(pcm)) {
+                            Log.i(TAG, "Potongan audio terakhir masuk antrean")
+                        } else {
+                            Log.e(TAG, "Potongan audio terakhir gagal masuk antrean")
+                        }
+                    } else {
+                        Log.d(TAG, "Sisa audio senyap dilewati")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Gagal memproses sisa audio", e)
+            }
+
+            beginUploadDrain()
+            return
+        }
+
+        // Error di luar STOP normal tetap memakai jalur darurat.
         if (running.get()) {
             mainHandler.post {
                 if (running.get()) {
                     stopCapture(
-                        finalStatus = errorMessage
-                            ?: "CAPTURE TERHENTI"
+                        finalStatus = errorMessage ?: "CAPTURE TERHENTI"
                     )
-
                     stopSelf()
                 }
             }
         }
+    }
+
+    private fun submitAudioChunk(pcm: ByteArray): Boolean {
+        if (!acceptingUploads.get()) return false
+
+        try {
+            uploadExecutor.execute {
+                try {
+                    if (!acceptingUploads.get()) return@execute
+
+                    val url = AppConfigStore
+                        .getWorkerUrl(this)
+                        .trim()
+                        .trimEnd('/')
+
+                    val token = AppConfigStore.getToken(this)
+
+                    if (url.isBlank() || token.isBlank()) {
+                        updateStatus("URL/TOKEN WORKER BELUM DIATUR")
+                        return@execute
+                    }
+
+                    updateStatus("MENGIRIM AUDIO KE CLOUDFLARE")
+
+                    val wav = createWav(pcm)
+                    val response = sendAudioWithRetry(url, token, wav)
+
+                    // Jangan tampilkan hasil jika capture sudah dihentikan.
+                    if (!acceptingUploads.get()) return@execute
+
+                    if (!response.optBoolean("ok", false)) {
+                        val error = response.optString(
+                            "error",
+                            "Pemrosesan audio gagal"
+                        )
+
+                        Log.e(TAG, "Worker error: $error")
+                        updateStatus("WORKER: $error")
+                        return@execute
+                    }
+
+                    val translated = response.optString(
+                        "translated",
+                        ""
+                    ).trim()
+
+                    val original = response.optString(
+                        "original",
+                        ""
+                    ).trim()
+
+                    if (translated.isBlank()) {
+                        updateStatus("TIDAK ADA UCAPAN TERDETEKSI")
+                        return@execute
+                    }
+
+                    val language = response.optString(
+                        "detected_language",
+                        "unknown"
+                    )
+
+                    Log.i(
+                        TAG,
+                        "Terjemahan diterima. Bahasa sumber: $language"
+                    )
+
+                    showTranslatedSubtitle(translated)
+                    speakTranslation(translated)
+
+                    updateStatus("TERJEMAHAN BERHASIL")
+
+                    Log.d(TAG, "Teks asli: $original")
+                    Log.d(TAG, "Teks terjemahan: $translated")
+
+                } catch (e: Exception) {
+                    Log.e(TAG, "Pengiriman audio gagal", e)
+
+                    if (acceptingUploads.get()) {
+                        updateStatus("KONEKSI GAGAL: ${e.message}")
+                    }
+                }
+            }
+            return true
+        } catch (e: RejectedExecutionException) {
+            Log.w(
+                TAG,
+                "Antrean audio penuh atau layanan sedang ditutup",
+                e
+            )
+
+            if (acceptingUploads.get()) {
+                updateStatus("POTONGAN AUDIO DILEWATI: ANTREAN PENUH")
+            }
+            return false
+        } catch (e: Exception) {
+            Log.e(TAG, "Tidak dapat menjadwalkan upload", e)
+
+            if (acceptingUploads.get()) {
+                updateStatus("GAGAL MENJADWALKAN AUDIO")
+            }
+            return false
+        }
+    }
+
+    private fun createWav(pcm: ByteArray): ByteArray {
+        val output = ByteArrayOutputStream(pcm.size + 44)
+        val data = DataOutputStream(output)
+
+        val byteRate = SAMPLE_RATE * CHANNEL_COUNT * 2
+        val blockAlign = CHANNEL_COUNT * 2
+
+        data.writeBytes("RIFF")
+        writeLittleEndianInt(data, 36 + pcm.size)
+        data.writeBytes("WAVE")
+
+        data.writeBytes("fmt ")
+        writeLittleEndianInt(data, 16)
+        writeLittleEndianShort(data, 1)
+        writeLittleEndianShort(data, CHANNEL_COUNT)
+        writeLittleEndianInt(data, SAMPLE_RATE)
+        writeLittleEndianInt(data, byteRate)
+        writeLittleEndianShort(data, blockAlign)
+        writeLittleEndianShort(data, 16)
+
+        data.writeBytes("data")
+        writeLittleEndianInt(data, pcm.size)
+        data.write(pcm)
+        data.flush()
+
+        return output.toByteArray()
+    }
+
+    private fun writeLittleEndianInt(
+        output: DataOutputStream,
+        value: Int
+    ) {
+        output.writeByte(value and 0xff)
+        output.writeByte((value shr 8) and 0xff)
+        output.writeByte((value shr 16) and 0xff)
+        output.writeByte((value shr 24) and 0xff)
+    }
+
+    private fun writeLittleEndianShort(
+        output: DataOutputStream,
+        value: Int
+    ) {
+        output.writeByte(value and 0xff)
+        output.writeByte((value shr 8) and 0xff)
+    }
+
+    private fun sendAudioWithRetry(
+        workerUrl: String,
+        token: String,
+        wav: ByteArray
+    ): JSONObject {
+        val endpoint = URL("$workerUrl/process")
+        val protocol = endpoint.protocol.lowercase(Locale.ROOT)
+
+        require(protocol == "http" || protocol == "https") {
+            "URL Worker harus menggunakan HTTP atau HTTPS"
+        }
+
+        var attempt = 0
+
+        while (true) {
+            if (!acceptingUploads.get()) {
+                throw InterruptedException("Capture sudah dihentikan")
+            }
+
+            try {
+                return sendAudio(workerUrl, token, wav)
+            } catch (e: WorkerHttpException) {
+                val retryable = e.statusCode == 429 ||
+                    e.statusCode in 500..599
+
+                if (!retryable || attempt >= MAX_UPLOAD_RETRIES) {
+                    throw e
+                }
+
+                attempt++
+                Log.w(
+                    TAG,
+                    "HTTP ${e.statusCode}; percobaan ulang $attempt/$MAX_UPLOAD_RETRIES"
+                )
+            } catch (e: IOException) {
+                if (attempt >= MAX_UPLOAD_RETRIES) throw e
+
+                attempt++
+                Log.w(
+                    TAG,
+                    "Gangguan jaringan; percobaan ulang $attempt/$MAX_UPLOAD_RETRIES",
+                    e
+                )
+            }
+
+            if (!acceptingUploads.get()) {
+                throw InterruptedException("Capture dihentikan saat retry")
+            }
+
+            try {
+                Thread.sleep(1000L * attempt)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw e
+            }
+        }
+    }
+
+    private fun sendAudio(
+        workerUrl: String,
+        token: String,
+        wav: ByteArray
+    ): JSONObject {
+        val endpoint = URL("$workerUrl/process")
+        val connection = endpoint.openConnection() as HttpURLConnection
+
+        synchronized(connectionLock) {
+            if (!acceptingUploads.get()) {
+                connection.disconnect()
+                throw IllegalStateException("Capture sudah dihentikan")
+            }
+
+            activeConnection = connection
+        }
+
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 20000
+            connection.readTimeout = 60000
+            connection.doOutput = true
+            connection.useCaches = false
+
+            connection.setRequestProperty(
+                "Authorization",
+                "Bearer $token"
+            )
+
+            connection.setRequestProperty(
+                "Content-Type",
+                "audio/wav"
+            )
+
+            connection.setRequestProperty(
+                "Accept",
+                "application/json"
+            )
+
+            connection.setFixedLengthStreamingMode(wav.size)
+
+            connection.outputStream.use { stream ->
+                stream.write(wav)
+                stream.flush()
+            }
+
+            val statusCode = connection.responseCode
+
+            val responseStream = if (statusCode in 200..299) {
+                connection.inputStream
+            } else {
+                connection.errorStream
+            }
+
+            val contentLength = connection.getHeaderFieldLong(
+                "Content-Length",
+                -1L
+            )
+
+            if (contentLength > MAX_RESPONSE_SIZE) {
+                throw IllegalStateException(
+                    "Respons Worker terlalu besar"
+                )
+            }
+
+            val responseText = responseStream?.use { stream ->
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var totalBytes = 0
+
+                while (true) {
+                    val remaining = MAX_RESPONSE_SIZE + 1 - totalBytes
+                    if (remaining <= 0) {
+                        throw IllegalStateException(
+                            "Respons Worker terlalu besar"
+                        )
+                    }
+
+                    val count = stream.read(
+                        buffer,
+                        0,
+                        minOf(buffer.size, remaining)
+                    )
+
+                    if (count < 0) break
+                    if (count == 0) continue
+
+                    output.write(buffer, 0, count)
+                    totalBytes += count
+
+                    if (totalBytes > MAX_RESPONSE_SIZE) {
+                        throw IllegalStateException(
+                            "Respons Worker terlalu besar"
+                        )
+                    }
+                }
+
+                String(output.toByteArray(), Charsets.UTF_8)
+            } ?: ""
+
+            if (statusCode !in 200..299) {
+                val errorMessage = try {
+                    JSONObject(responseText).optString(
+                        "error",
+                        "Kesalahan server"
+                    )
+                } catch (_: Exception) {
+                    "Respons error bukan JSON valid"
+                }
+
+                throw WorkerHttpException(
+                    statusCode,
+                    "HTTP $statusCode: $errorMessage"
+                )
+            }
+
+            return try {
+                JSONObject(responseText)
+            } catch (e: Exception) {
+                throw IllegalStateException(
+                    "Respons Worker tidak valid (HTTP $statusCode)"
+                )
+            }
+
+        } finally {
+            try {
+                connection.disconnect()
+            } finally {
+                synchronized(connectionLock) {
+                    if (activeConnection === connection) {
+                        activeConnection = null
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showTranslatedSubtitle(text: String) {
+        mainHandler.post {
+            if (!acceptingUploads.get()) return@post
+
+            val intent = Intent(
+                this,
+                FloatingSubtitleService::class.java
+            ).apply {
+                action = FloatingSubtitleService.ACTION_UPDATE
+                putExtra(
+                    FloatingSubtitleService.EXTRA_TEXT,
+                    text
+                )
+            }
+
+            try {
+                startService(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Gagal memperbarui subtitle", e)
+            }
+        }
+    }
+
+    private fun speakTranslation(text: String) {
+        mainHandler.post {
+            if (
+                !acceptingUploads.get() ||
+                gracefulShutdownCompleted.get()
+            ) {
+                return@post
+            }
+
+            if (text == lastSpokenText) return@post
+            lastSpokenText = text
+
+            if (pendingTtsTexts.size >= MAX_PENDING_TTS) {
+                pendingTtsTexts.removeFirst()
+                Log.w(TAG, "Antrean TTS penuh; teks tertua dilewati")
+            }
+
+            pendingTtsTexts.addLast(text)
+
+            Log.d(
+                TAG,
+                "Terjemahan masuk antrean TTS. Antrean=${pendingTtsTexts.size}"
+            )
+
+            flushPendingTts()
+        }
+    }
+
+    private fun completeTtsUtterance(
+        utteranceId: String?,
+        result: String
+    ) {
+        if (utteranceId == null || utteranceId != activeTtsUtteranceId) {
+            Log.d(TAG, "Callback TTS lama diabaikan: $utteranceId")
+            return
+        }
+
+        activeTtsUtteranceId = null
+        ttsOutstandingCount = 0
+
+        Log.d(TAG, "$result: $utteranceId")
+
+        if (acceptingUploads.get()) {
+            flushPendingTts()
+        }
+    }
+
+    private fun flushPendingTts() {
+        if (
+            !acceptingUploads.get() ||
+            !ttsReady ||
+            activeTtsUtteranceId != null ||
+            pendingTtsTexts.isEmpty()
+        ) {
+            return
+        }
+
+        val text = pendingTtsTexts.removeFirst()
+        val utteranceId = "live_translator_${System.nanoTime()}"
+
+        activeTtsUtteranceId = utteranceId
+        ttsOutstandingCount = 1
+
+        try {
+            val result = textToSpeech?.speak(
+                text,
+                TextToSpeech.QUEUE_ADD,
+                null,
+                utteranceId
+            ) ?: TextToSpeech.ERROR
+
+            if (result == TextToSpeech.ERROR) {
+                activeTtsUtteranceId = null
+                ttsOutstandingCount = 0
+                Log.e(TAG, "TTS menolak ucapan: $utteranceId")
+                flushPendingTts()
+            } else {
+                Log.d(TAG, "Ucapan dikirim ke TTS: $utteranceId")
+            }
+        } catch (e: Exception) {
+            activeTtsUtteranceId = null
+            ttsOutstandingCount = 0
+            Log.e(TAG, "TTS gagal membacakan terjemahan", e)
+            flushPendingTts()
+        }
+    }
+
+    private fun submitFinalAudioChunk(pcm: ByteArray): Boolean {
+        // Capture thread adalah satu-satunya produsen setelah STOP diminta.
+        // Tunggu sampai ada ruang agar potongan terakhir tidak ditolak.
+        while (
+            acceptingUploads.get() &&
+            !uploadExecutor.isShutdown &&
+            uploadExecutor.queue.remainingCapacity() == 0
+        ) {
+            try {
+                Thread.sleep(50)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                Log.e(TAG, "Menunggu antrean audio terinterupsi")
+                return false
+            }
+        }
+
+        if (!acceptingUploads.get() || uploadExecutor.isShutdown) {
+            Log.e(TAG, "Antrean sudah ditutup sebelum audio terakhir dikirim")
+            return false
+        }
+
+        return submitAudioChunk(pcm)
+    }
+
+    private fun requestGracefulStop() {
+        if (!gracefulStopRequested.compareAndSet(false, true)) {
+            return
+        }
+
+        updateStatus("MENYELESAIKAN AUDIO TERAKHIR")
+
+        running.set(false)
+
+        val recorder = audioRecord
+        val thread = captureThread
+
+        // Tidak ada capture thread yang dapat menyelesaikan audio.
+        if (thread == null) {
+            try {
+                recorder?.stop()
+            } catch (e: Exception) {
+                Log.w(TAG, "AudioRecord sudah berhenti atau gagal dihentikan", e)
+            }
+
+            beginUploadDrain()
+            return
+        }
+
+        // Thread tetap akan keluar dan memulai drain meskipun recorder null.
+        if (recorder == null) {
+            return
+        }
+
+        try {
+            // Menghentikan read() agar captureLoop menyelesaikan sisa audio.
+            recorder.stop()
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal menghentikan AudioRecord secara normal", e)
+
+            stopCapture(
+                finalStatus = "PENGHENTIAN DARURAT: ${e.message}"
+            )
+            stopSelf()
+        }
+    }
+
+    private fun beginUploadDrain() {
+        if (!gracefulFinalizationStarted.compareAndSet(false, true)) {
+            return
+        }
+
+        updateStatus("MENUNGGU HASIL TERJEMAHAN")
+
+        // Tidak menerima tugas baru setelah seluruh potongan audio dikirim.
+        uploadExecutor.shutdown()
+
+        Thread {
+            try {
+                while (!uploadExecutor.awaitTermination(
+                    1,
+                    TimeUnit.SECONDS
+                )) {
+                    // Menunggu upload aktif dan antrean selesai.
+                }
+
+                mainHandler.post {
+                    waitForTtsAndFinalize(System.currentTimeMillis())
+                }
+
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                Log.e(TAG, "Penungguan antrean upload terinterupsi", e)
+
+                mainHandler.post {
+                    stopCapture(
+                        finalStatus = "PENGHENTIAN DARURAT: ANTREAN TERGANGGU"
+                    )
+                    stopSelf()
+                }
+            }
+        }.apply {
+            name = "LiveTranslatorUploadDrain"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun waitForTtsAndFinalize(startTime: Long) {
+        // Jika TTS sudah siap, pastikan semua teks yang tertunda dikirim.
+        flushPendingTts()
+
+        val speaking = try {
+            textToSpeech?.isSpeaking == true
+        } catch (e: Exception) {
+            Log.w(TAG, "Tidak dapat memeriksa status TTS", e)
+            false
+        }
+
+        val hasPending = pendingTtsTexts.isNotEmpty()
+        val hasOutstanding = ttsOutstandingCount > 0
+        val elapsed = System.currentTimeMillis() - startTime
+
+        if (
+            (hasPending || hasOutstanding || speaking) &&
+            elapsed < 30000L
+        ) {
+            mainHandler.postDelayed({
+                waitForTtsAndFinalize(startTime)
+            }, 250L)
+            return
+        }
+
+        if (hasPending || hasOutstanding || speaking) {
+            Log.w(
+                TAG,
+                "Batas waktu TTS tercapai. " +
+                    "Antrean=${pendingTtsTexts.size}, " +
+                    "ucapan aktif=$ttsOutstandingCount, speaking=$speaking"
+            )
+
+            pendingTtsTexts.clear()
+            activeTtsUtteranceId = null
+            ttsOutstandingCount = 0
+
+            try {
+                textToSpeech?.stop()
+            } catch (e: Exception) {
+                Log.w(TAG, "Gagal menghentikan TTS", e)
+            }
+        } else {
+            Log.i(TAG, "Semua antrean TTS selesai.")
+        }
+
+        finishGracefulStop()
+    }
+
+    private fun finishGracefulStop() {
+        acceptingUploads.set(false)
+
+        val thread = captureThread
+        if (thread != null && thread !== Thread.currentThread()) {
+            try {
+                thread.join(1000)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        captureThread = null
+
+        val recorder = audioRecord
+        audioRecord = null
+
+        try {
+            recorder?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioRecord release", e)
+        }
+
+        val oldProjection = projection
+        projection = null
+
+        try {
+            oldProjection?.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaProjection stop", e)
+        }
+
+        try {
+            stopService(
+                Intent(this, FloatingSubtitleService::class.java)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal menutup Floating Subtitle", e)
+        }
+
+        getSharedPreferences(PREFS, MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_LEVEL, 0)
+            .apply()
+
+        updateStatus("BERHENTI")
+
+        if (Build.VERSION.SDK_INT >= 24) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+
+        gracefulShutdownCompleted.set(true)
+
+        Log.i(TAG, "Graceful shutdown selesai")
+        stopSelf()
     }
 
     private fun stopCapture(
@@ -320,6 +1215,35 @@ class AudioCaptureService : Service() {
         updateStatus: Boolean = true
     ) {
         running.set(false)
+        acceptingUploads.set(false)
+
+        // Batalkan koneksi HTTP yang sedang mengirim audio.
+        synchronized(connectionLock) {
+            try {
+                activeConnection?.disconnect()
+            } catch (e: Exception) {
+                Log.w(TAG, "Gagal membatalkan koneksi HTTP", e)
+            }
+        }
+
+        // Buang audio yang belum diproses.
+        uploadExecutor.queue.clear()
+
+        // Hentikan suara terjemahan yang sedang berjalan.
+        try {
+            textToSpeech?.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal menghentikan TTS", e)
+        }
+
+        // Hilangkan jendela Floating Subtitle.
+        try {
+            stopService(
+                Intent(this, FloatingSubtitleService::class.java)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal menghentikan Floating Subtitle", e)
+        }
 
         val recorder = audioRecord
         audioRecord = null
@@ -385,11 +1309,38 @@ class AudioCaptureService : Service() {
     }
 
     override fun onDestroy() {
-        stopCapture(
-            finalStatus = "LAYANAN DITUTUP"
-        )
+        val completed = gracefulShutdownCompleted.get()
+
+        if (!completed) {
+            // Penutupan tidak normal tetap memakai jalur darurat.
+            stopCapture(
+                finalStatus = "LAYANAN DITUTUP",
+                updateStatus = running.get()
+            )
+
+            try {
+                uploadExecutor.shutdownNow()
+            } catch (e: Exception) {
+                Log.w(TAG, "Executor shutdown", e)
+            }
+        } else {
+            Log.i(TAG, "onDestroy: graceful shutdown sudah selesai")
+        }
 
         mainHandler.removeCallbacksAndMessages(null)
+
+        ttsReady = false
+
+        try {
+            if (!completed) {
+                textToSpeech?.stop()
+            }
+            textToSpeech?.shutdown()
+        } catch (e: Exception) {
+            Log.w(TAG, "TTS shutdown", e)
+        }
+
+        textToSpeech = null
 
         super.onDestroy()
     }
