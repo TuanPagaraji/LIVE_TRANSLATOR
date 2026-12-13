@@ -31,6 +31,7 @@ class MainActivity : Activity() {
     private val muted = Color.rgb(165, 184, 207)
 
     private lateinit var statusText: TextView
+    private lateinit var detectedLanguageText: TextView
     private lateinit var levelText: TextView
     private lateinit var overlayStatusText: TextView
     private lateinit var startButton: Button
@@ -53,6 +54,11 @@ class MainActivity : Activity() {
             statusText.text = prefs.getString(
                 AudioCaptureService.KEY_STATUS,
                 "SIAP"
+            )
+
+            detectedLanguageText.text = prefs.getString(
+                AudioCaptureService.KEY_LANGUAGE,
+                "Belum ada bahasa terdeteksi"
             )
 
             levelText.text = "Level Audio: ${
@@ -154,6 +160,20 @@ class MainActivity : Activity() {
 
         statusText = label("SIAP", 20f, orange, true)
         statusCard.addView(statusText)
+
+        statusCard.addView(space(12))
+        statusCard.addView(
+            label("BAHASA VIDEO", 12f, muted, true)
+        )
+        statusCard.addView(space(5))
+
+        detectedLanguageText = label(
+            "Belum ada bahasa terdeteksi",
+            17f,
+            white,
+            true
+        )
+        statusCard.addView(detectedLanguageText)
 
         statusCard.addView(space(12))
         levelText = label("Level Audio: 0%", 14f, white, true)
@@ -297,7 +317,7 @@ class MainActivity : Activity() {
         content.addView(space(30))
 
         val footer = label(
-            "Dibuat : Tumpal TTambunan",
+            "Dibuat : Tumpal Tambunan",
             12f,
             muted,
             true

@@ -188,7 +188,7 @@ class FloatingSubtitleService : Service() {
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            maxLines = 5
+            maxLines = 8
             setLineSpacing(dp(3).toFloat(), 1f)
         }
 
@@ -200,8 +200,11 @@ class FloatingSubtitleService : Service() {
             )
         )
 
+        val screenWidth = resources.displayMetrics.widthPixels
+        val overlayWidth = (screenWidth - dp(20)).coerceAtLeast(dp(250))
+
         val params = WindowManager.LayoutParams(
-            dp(330),
+            overlayWidth,
             WindowManager.LayoutParams.WRAP_CONTENT,
             if (Build.VERSION.SDK_INT >= 26) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY

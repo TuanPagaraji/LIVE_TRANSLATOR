@@ -51,6 +51,7 @@ class AudioCaptureService : Service() {
         const val PREFS = "live_translator_audio"
         const val KEY_STATUS = "status"
         const val KEY_LEVEL = "level"
+        const val KEY_LANGUAGE = "detected_language"
 
         private const val CHANNEL_ID = "live_translator_capture"
         private const val NOTIFICATION_ID = 1001
@@ -58,7 +59,7 @@ class AudioCaptureService : Service() {
 
         private const val SAMPLE_RATE = 16000
         private const val CHANNEL_COUNT = 2
-        private const val CHUNK_SECONDS = 5
+        private const val CHUNK_SECONDS = 2
         private const val CHUNK_SAMPLES =
             SAMPLE_RATE * CHANNEL_COUNT * CHUNK_SECONDS
 
@@ -82,14 +83,14 @@ class AudioCaptureService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Satu upload aktif dan maksimal dua belas potongan menunggu.
+    // Satu upload aktif dan maksimal dua potongan menunggu.
     // Batas antrean menjaga penggunaan RAM tetap terkendali.
     private val uploadExecutor = ThreadPoolExecutor(
         1,
         1,
         0L,
         TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue<Runnable>(12),
+        ArrayBlockingQueue<Runnable>(2),
         ThreadPoolExecutor.AbortPolicy()
     )
 
@@ -543,8 +544,16 @@ class AudioCaptureService : Service() {
     private fun submitAudioChunk(pcm: ByteArray): Boolean {
         if (!acceptingUploads.get()) return false
 
+        val queuedAtNanos = System.nanoTime()
+
         try {
             uploadExecutor.execute {
+                val uploadStartedAtNanos = System.nanoTime()
+                Log.i(
+                    TAG,
+                    "LATENCY antrean: ${(uploadStartedAtNanos - queuedAtNanos) / 1_000_000} ms"
+                )
+
                 try {
                     if (!acceptingUploads.get()) return@execute
 
@@ -563,7 +572,14 @@ class AudioCaptureService : Service() {
                     updateStatus("MENGIRIM AUDIO KE CLOUDFLARE")
 
                     val wav = createWav(pcm)
+                    val cloudflareStartedAtNanos = System.nanoTime()
                     val response = sendAudioWithRetry(url, token, wav)
+                    val cloudflareFinishedAtNanos = System.nanoTime()
+
+                    Log.i(
+                        TAG,
+                        "LATENCY Cloudflare: ${(cloudflareFinishedAtNanos - cloudflareStartedAtNanos) / 1_000_000} ms"
+                    )
 
                     // Jangan tampilkan hasil jika capture sudah dihentikan.
                     if (!acceptingUploads.get()) return@execute
@@ -589,15 +605,32 @@ class AudioCaptureService : Service() {
                         ""
                     ).trim()
 
+                    val language = response.optString(
+                        "detected_language",
+                        ""
+                    ).trim()
+
+                    if (language.isNotBlank() && language != "unknown") {
+                        val languageName = getLanguageName(language)
+
+                        getSharedPreferences(PREFS, MODE_PRIVATE)
+                            .edit()
+                            .putString(
+                                KEY_LANGUAGE,
+                                "Bahasa $languageName terdeteksi"
+                            )
+                            .apply()
+
+                        Log.i(
+                            TAG,
+                            "Bahasa terdeteksi: $languageName"
+                        )
+                    }
+
                     if (translated.isBlank()) {
                         updateStatus("TIDAK ADA UCAPAN TERDETEKSI")
                         return@execute
                     }
-
-                    val language = response.optString(
-                        "detected_language",
-                        "unknown"
-                    )
 
                     Log.i(
                         TAG,
@@ -884,7 +917,15 @@ class AudioCaptureService : Service() {
     }
 
     private fun showTranslatedSubtitle(text: String) {
+        val subtitlePostedAtNanos = System.nanoTime()
+
         mainHandler.post {
+            val subtitleDisplayedAtNanos = System.nanoTime()
+            Log.i(
+                TAG,
+                "LATENCY pengiriman subtitle ke Main Thread: ${(subtitleDisplayedAtNanos - subtitlePostedAtNanos) / 1_000_000} ms"
+            )
+
             if (!acceptingUploads.get()) return@post
 
             val intent = Intent(
@@ -1299,6 +1340,56 @@ class AudioCaptureService : Service() {
         }
 
         Log.i(TAG, "Audio capture dihentikan")
+    }
+
+    private fun getLanguageName(language: String): String {
+        return when (language.lowercase(Locale.ROOT)) {
+            "en", "english" -> "Inggris"
+            "id", "indonesian" -> "Indonesia"
+            "ja", "japanese" -> "Jepang"
+            "zh", "chinese" -> "Mandarin"
+            "ko", "korean" -> "Korea"
+            "es", "spanish" -> "Spanyol"
+            "fr", "french" -> "Prancis"
+            "de", "german" -> "Jerman"
+            "it", "italian" -> "Italia"
+            "pt", "portuguese" -> "Portugis"
+            "ru", "russian" -> "Rusia"
+            "ar", "arabic" -> "Arab"
+            "hi", "hindi" -> "Hindi"
+            "nl", "dutch" -> "Belanda"
+            "tr", "turkish" -> "Turki"
+            "vi", "vietnamese" -> "Vietnam"
+            "th", "thai" -> "Thailand"
+            "ms", "malay" -> "Melayu"
+            "pl", "polish" -> "Polandia"
+            "sv", "swedish" -> "Swedia"
+            "da", "danish" -> "Denmark"
+            "fi", "finnish" -> "Finlandia"
+            "no", "norwegian" -> "Norwegia"
+            "el", "greek" -> "Yunani"
+            "he", "hebrew" -> "Ibrani"
+            "bn", "bengali" -> "Bengali"
+            "fa", "persian" -> "Persia"
+            "ta", "tamil" -> "Tamil"
+            "te", "telugu" -> "Telugu"
+            "ur", "urdu" -> "Urdu"
+            "sw", "swahili" -> "Swahili"
+            "uk", "ukrainian" -> "Ukraina"
+            "ro", "romanian" -> "Rumania"
+            "hu", "hungarian" -> "Hungaria"
+            "cs", "czech" -> "Ceko"
+            "hr", "croatian" -> "Kroasia"
+            "sr", "serbian" -> "Serbia"
+            "bg", "bulgarian" -> "Bulgaria"
+            "ca", "catalan" -> "Katalan"
+            "sk", "slovak" -> "Slovakia"
+            "sl", "slovenian" -> "Slovenia"
+            "mr", "marathi" -> "Marathi"
+            else -> language.replaceFirstChar {
+                if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString()
+            }
+        }
     }
 
     private fun updateStatus(value: String) {
