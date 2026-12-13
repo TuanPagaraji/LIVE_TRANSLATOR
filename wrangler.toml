@@ -1,0 +1,6 @@
+name = "live-translator-ai"
+main = "cloudflare/worker.js"
+compatibility_date = "2026-12-13"
+
+[ai]
+binding = "AI"

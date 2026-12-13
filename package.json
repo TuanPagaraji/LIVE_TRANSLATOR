@@ -1,0 +1,9 @@
+{
+  "name": "live-translator-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloudflare Workers AI backend for LIVE TRANSLATOR",
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
