@@ -140,7 +140,7 @@ class FloatingSubtitleService : Service() {
         }
 
         val title = TextView(this).apply {
-            text = "LIVE TRANSLATOR"
+            setText("LIVE TRANSLATOR")
             textSize = 11f
             setTextColor(Color.rgb(90, 175, 255))
             typeface = Typeface.DEFAULT_BOLD
@@ -156,7 +156,7 @@ class FloatingSubtitleService : Service() {
         )
 
         val closeButton = TextView(this).apply {
-            text = "✕"
+            setText("✕")
             textSize = 17f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
