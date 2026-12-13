@@ -128,8 +128,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "$APP_TOKEN" ]; then
-            echo "ERROR: LIVE_TRANSLATOR_APP_TOKEN kosong."
+          # Normalisasi token agar tidak mengandung CR/LF.
+          APP_TOKEN="$(printf '%s' "$APP_TOKEN" | tr -d '\r\n')"
+
+          if [[ ! "$APP_TOKEN" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: APP_TOKEN harus tepat 64 karakter hexadecimal."
             exit 1
           fi
 
