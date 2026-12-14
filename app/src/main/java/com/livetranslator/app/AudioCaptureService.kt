@@ -20,6 +20,7 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import android.util.Base64
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -678,8 +679,15 @@ class AudioCaptureService : Service() {
                 val pcm = PersistentAudioStore.readAudio(file)
                 val wav = createWav(pcm)
 
+                val contextJson = PersistentAudioStore.recentTranscriptContext(this)
+                val contextHeader = if (contextJson.isBlank()) "" else
+                    Base64.encodeToString(
+                        contextJson.toByteArray(Charsets.UTF_8),
+                        Base64.NO_WRAP
+                    )
+
                 val started = System.nanoTime()
-                val response = sendAudioWithRetry(url, token, wav)
+                val response = sendAudioWithRetry(url, token, wav, contextHeader)
                 val elapsed = (System.nanoTime() - started) / 1_000_000
 
                 Log.i(TAG, "Cloudflare selesai dalam ${elapsed} ms")
@@ -865,7 +873,8 @@ class AudioCaptureService : Service() {
     private fun sendAudioWithRetry(
         workerUrl: String,
         token: String,
-        wav: ByteArray
+        wav: ByteArray,
+        contextHeader: String
     ): JSONObject {
         val endpoint = URL("$workerUrl/process")
         val protocol = endpoint.protocol.lowercase(Locale.ROOT)
@@ -882,7 +891,7 @@ class AudioCaptureService : Service() {
             }
 
             try {
-                return sendAudio(workerUrl, token, wav)
+                return sendAudio(workerUrl, token, wav, contextHeader)
             } catch (e: WorkerHttpException) {
                 val retryable = e.statusCode == 429 ||
                     e.statusCode in 500..599
@@ -923,7 +932,8 @@ class AudioCaptureService : Service() {
     private fun sendAudio(
         workerUrl: String,
         token: String,
-        wav: ByteArray
+        wav: ByteArray,
+        contextHeader: String
     ): JSONObject {
         val endpoint = URL("$workerUrl/process")
         val connection = endpoint.openConnection() as HttpURLConnection
@@ -958,6 +968,13 @@ class AudioCaptureService : Service() {
                 "Accept",
                 "application/json"
             )
+
+            if (contextHeader.isNotBlank()) {
+                connection.setRequestProperty(
+                    "X-Translation-Context",
+                    contextHeader
+                )
+            }
 
             connection.setFixedLengthStreamingMode(wav.size)
 

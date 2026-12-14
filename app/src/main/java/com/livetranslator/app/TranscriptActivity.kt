@@ -1,6 +1,7 @@
 package com.livetranslator.app
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -108,6 +109,40 @@ class TranscriptActivity : Activity() {
         )
 
         root.addView(space(12))
+
+        val clearButton = button("BERSIHKAN HASIL TERJEMAHAN", Color.rgb(190, 55, 55))
+        clearButton.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Bersihkan hasil terjemahan?")
+                .setMessage(
+                    "Semua riwayat terjemahan akan dihapus. " +
+                    "Audio asli, arsip audio, dan antrean audio tertunda tetap aman."
+                )
+                .setNegativeButton("BATAL", null)
+                .setPositiveButton("BERSIHKAN") { _, _ ->
+                    val cleared = PersistentAudioStore.clearTranscript(this)
+                    lastRecordCount = -1
+                    loadTranscript()
+
+                    Toast.makeText(
+                        this,
+                        if (cleared) "Riwayat terjemahan dibersihkan."
+                        else "Gagal membersihkan riwayat.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                .show()
+        }
+
+        root.addView(
+            clearButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(50)
+            )
+        )
+
+        root.addView(space(8))
 
         val copyButton = button("SALIN SEMUA TERJEMAHAN", blue)
         copyButton.setOnClickListener {

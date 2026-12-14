@@ -2,6 +2,7 @@ package com.livetranslator.app
 
 import android.content.Context
 import org.json.JSONObject
+import org.json.JSONArray
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -337,6 +338,57 @@ object PersistentAudioStore {
             }
 
             return result
+        }
+    }
+
+
+    /**
+     * Mengambil konteks percakapan dari transkrip sebelumnya.
+     * Hanya teks asli dan bahasa yang tersedia yang digunakan.
+     */
+    fun recentTranscriptContext(
+        context: Context,
+        maxRecords: Int = 4,
+        maxChars: Int = 1000
+    ): String {
+        if (maxRecords <= 0 || maxChars <= 0) return ""
+
+        synchronized(lock) {
+            val records = readTranscript(context)
+                .filter {
+                    it.optString("original").isNotBlank() &&
+                    it.optString("language").isNotBlank()
+                }
+                .takeLast(maxRecords)
+
+            val selected = mutableListOf<JSONObject>()
+            var remaining = maxChars
+
+            for (record in records.asReversed()) {
+                if (remaining <= 0) break
+
+                val original = record.optString("original").trim()
+                val language = record.optString("language").trim()
+
+                if (original.isBlank() || language.isBlank()) continue
+
+                val text = original.take(remaining)
+                if (text.isBlank()) continue
+
+                selected.add(JSONObject().apply {
+                    put("language", language)
+                    put("original", text)
+                })
+
+                remaining -= text.length
+            }
+
+            if (selected.isEmpty()) return ""
+
+            val result = JSONArray()
+            selected.asReversed().forEach { result.put(it) }
+
+            return result.toString()
         }
     }
 
