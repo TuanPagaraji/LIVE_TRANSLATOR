@@ -228,6 +228,32 @@ object PersistentAudioStore {
         return file.readBytes()
     }
 
+    /**
+     * Mengarsipkan audio yang tidak menghasilkan transkripsi.
+     * File tetap disimpan, tetapi tidak menghalangi antrean.
+     */
+    fun archiveAudio(file: File, reason: String): File {
+        synchronized(lock) {
+            val archiveDir = File(file.parentFile, "audio_review")
+            if (!archiveDir.exists() && !archiveDir.mkdirs()) {
+                throw IllegalStateException("Gagal membuat arsip audio")
+            }
+
+            val destination = File(
+                archiveDir,
+                file.nameWithoutExtension + "_" +
+                    reason + ".pcm"
+            )
+
+            if (!file.renameTo(destination)) {
+                throw IllegalStateException(
+                    "Gagal mengarsipkan audio: ${file.name}"
+                )
+            }
+            return destination
+        }
+    }
+
     fun deleteAudio(file: File): Boolean {
         synchronized(lock) {
             return !file.exists() || file.delete()

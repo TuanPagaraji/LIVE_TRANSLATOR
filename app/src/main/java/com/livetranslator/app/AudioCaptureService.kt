@@ -758,16 +758,20 @@ class AudioCaptureService : Service() {
                     Log.d(TAG, "Teks asli: $original")
                     Log.d(TAG, "Terjemahan: $translated")
                 } else {
-                    // Jangan hapus audio jika Worker tidak menghasilkan teks.
-                    // Audio dipertahankan agar dapat diperiksa atau dicoba ulang.
+                    // Audio tanpa hasil tetap disimpan di arsip.
+                    // Lanjutkan antrean agar satu file tidak memblokir lainnya.
+                    val archived = PersistentAudioStore.archiveAudio(
+                        file,
+                        "no_translation"
+                    )
                     Log.w(
                         TAG,
-                        "TERJEMAHAN KOSONG - AUDIO DIPERTAHANKAN: ${file.name}"
+                        "AUDIO TANPA TERJEMAHAN DIARSIPKAN: ${archived.name}"
                     )
                     updateStatus(
-                        "AUDIO DIPERTAHANKAN - TERJEMAHAN KOSONG"
+                        "AUDIO TANPA UCAPAN DIARSIPKAN - MELANJUTKAN ANTREAN"
                     )
-                    break
+                    continue
                 }
 
                 // Baru hapus setelah respons valid dan,
