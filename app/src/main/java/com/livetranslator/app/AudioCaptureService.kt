@@ -65,7 +65,7 @@ class AudioCaptureService : Service() {
 
         private const val MIN_AUDIO_RMS = 250.0
         private const val MAX_RESPONSE_SIZE = 1024 * 1024
-        private const val MAX_PENDING_TTS = 3
+        // Antrean TTS tidak dibatasi dengan membuang teks.
         private const val MAX_UPLOAD_RETRIES = 2
     }
 
@@ -74,6 +74,10 @@ class AudioCaptureService : Service() {
     private var captureThread: Thread? = null
 
     private val running = AtomicBoolean(false)
+
+    private val persistentDrainScheduled = AtomicBoolean(false)
+    private val persistentDrainLock = Any()
+
 
     // Status untuk menyelesaikan antrean ketika STOP normal.
     private val acceptingUploads = AtomicBoolean(false)
@@ -380,8 +384,35 @@ class AudioCaptureService : Service() {
                 )
             }
 
+            // Bersihkan file sementara dari penulisan yang terputus.
+            val removedTempFiles =
+                PersistentAudioStore.cleanupOrphanedTempFiles(this)
+
+            if (removedTempFiles > 0) {
+                Log.i(
+                    TAG,
+                    "File audio sementara dibersihkan: $removedTempFiles"
+                )
+            }
+
+            // Pulihkan audio staging dari sesi sebelumnya.
+            val recoveredCapture =
+                PersistentAudioStore.recoverInterruptedCapture(this)
+
+            if (recoveredCapture != null) {
+                Log.w(
+                    TAG,
+                    "AUDIO SESI SEBELUMNYA DIPULIHKAN: ${recoveredCapture.name}"
+                )
+            }
+
             // Siapkan status untuk sesi capture yang baru.
             acceptingUploads.set(true)
+
+
+            // Pulihkan audio tertunda dari sesi sebelumnya.
+            schedulePersistentDrain()
+
             gracefulStopRequested.set(false)
             gracefulFinalizationStarted.set(false)
             gracefulShutdownCompleted.set(false)
@@ -412,7 +443,6 @@ class AudioCaptureService : Service() {
     private fun captureLoop(bufferSamples: Int) {
         val buffer = ShortArray(bufferSamples.coerceAtLeast(1024))
 
-        val chunkStream = ByteArrayOutputStream()
         var chunkSampleCount = 0
         var sumSquares = 0.0
         var errorMessage: String? = null
@@ -435,9 +465,6 @@ class AudioCaptureService : Service() {
                         localSum += value * value
                     }
 
-                    sumSquares += localSum
-                    chunkSampleCount += count
-
                     val bytes = ByteArray(count * 2)
 
                     for (i in 0 until count) {
@@ -447,7 +474,12 @@ class AudioCaptureService : Service() {
                             (sample shr 8).toByte()
                     }
 
-                    chunkStream.write(bytes)
+                    // Simpan hasil capture sebelum melanjutkan pemrosesan.
+                    // Jika gagal, staging yang sudah ada tidak dihapus.
+                    PersistentAudioStore.appendCapture(this, bytes)
+
+                    sumSquares += localSum
+                    chunkSampleCount += count
 
                     val rms = sqrt(localSum / count)
 
@@ -463,27 +495,34 @@ class AudioCaptureService : Service() {
                         .apply()
 
                     if (chunkSampleCount >= CHUNK_SAMPLES) {
-                        val pcm = chunkStream.toByteArray()
-
                         val averageRms = sqrt(
                             sumSquares / chunkSampleCount
                         )
 
                         if (averageRms >= MIN_AUDIO_RMS) {
-                            val accepted = submitAudioChunk(pcm)
+                            val file =
+                                PersistentAudioStore.finalizeCapture(this)
 
-                            if (!accepted && acceptingUploads.get()) {
-                                Log.e(
+                            if (file != null) {
+                                Log.i(
                                     TAG,
-                                    "AUDIO TIDAK TERKIRIM: antrean upload mencapai batas kapasitas"
+                                    "Audio capture difinalisasi: ${file.name}"
                                 )
-                                updateStatus("ANTREAN PENUH: AUDIO TIDAK TERKIRIM")
+                                updateStatus(
+                                    "AUDIO TERSIMPAN - MENUNGGU TERJEMAHAN"
+                                )
+                                schedulePersistentDrain()
                             }
                         } else {
+                            if (!PersistentAudioStore.discardCapture(this)) {
+                                throw IllegalStateException(
+                                    "Gagal membuang staging audio senyap"
+                                )
+                            }
+
                             Log.d(TAG, "Potongan audio senyap dilewati")
                         }
 
-                        chunkStream.reset()
                         chunkSampleCount = 0
                         sumSquares = 0.0
                     }
@@ -494,41 +533,53 @@ class AudioCaptureService : Service() {
                 }
 
             } catch (e: Exception) {
-                Log.e(TAG, "Audio read error", e)
+                Log.e(TAG, "Audio capture atau penyimpanan gagal", e)
                 errorMessage = "KESALAHAN AUDIO: ${e.message}"
                 break
             }
         }
 
-        // STOP normal: kirim sisa audio sebelum antrean ditutup.
+        // STOP normal: finalisasi staging yang belum mencapai 2 detik.
         if (gracefulStopRequested.get()) {
             try {
-                if (chunkSampleCount > 0 && chunkStream.size() > 0) {
-                    val pcm = chunkStream.toByteArray()
+                if (chunkSampleCount > 0) {
                     val averageRms = sqrt(
                         sumSquares / chunkSampleCount
                     )
 
                     if (averageRms >= MIN_AUDIO_RMS) {
-                        Log.i(TAG, "Menunggu kapasitas untuk audio terakhir")
-                        if (submitFinalAudioChunk(pcm)) {
-                            Log.i(TAG, "Potongan audio terakhir masuk antrean")
-                        } else {
-                            Log.e(TAG, "Potongan audio terakhir gagal masuk antrean")
+                        val file =
+                            PersistentAudioStore.finalizeCapture(this)
+
+                        if (file != null) {
+                            Log.i(
+                                TAG,
+                                "Audio terakhir difinalisasi: ${file.name}"
+                            )
                         }
+
+                        schedulePersistentDrain()
                     } else {
+                        if (!PersistentAudioStore.discardCapture(this)) {
+                            throw IllegalStateException(
+                                "Gagal membuang staging audio terakhir yang senyap"
+                            )
+                        }
+
                         Log.d(TAG, "Sisa audio senyap dilewati")
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Gagal memproses sisa audio", e)
+                // Staging dipertahankan jika finalisasi gagal.
+                Log.e(TAG, "Gagal memfinalisasi audio terakhir", e)
             }
 
             beginUploadDrain()
             return
         }
 
-        // Error di luar STOP normal tetap memakai jalur darurat.
+        // Jika capture berhenti tidak normal, staging tetap ada
+        // dan akan dipulihkan ketika sesi berikutnya dimulai.
         if (running.get()) {
             mainHandler.post {
                 if (running.get()) {
@@ -541,138 +592,224 @@ class AudioCaptureService : Service() {
         }
     }
 
+
     private fun submitAudioChunk(pcm: ByteArray): Boolean {
         if (!acceptingUploads.get()) return false
 
-        val queuedAtNanos = System.nanoTime()
+        return try {
+            val file = PersistentAudioStore.enqueue(this, pcm)
+
+            Log.i(
+                TAG,
+                "Audio tersimpan permanen: ${file.name}, ${pcm.size} bytes"
+            )
+
+            updateStatus(
+                "AUDIO TERSIMPAN - MENUNGGU TERJEMAHAN"
+            )
+
+            schedulePersistentDrain()
+            true
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal menyimpan audio permanen", e)
+            updateStatus("GAGAL MENYIMPAN AUDIO")
+            false
+        }
+    }
+
+    private fun schedulePersistentDrain() {
+        if (!acceptingUploads.get()) return
+
+        if (!persistentDrainScheduled.compareAndSet(false, true)) {
+            return
+        }
 
         try {
             uploadExecutor.execute {
-                val uploadStartedAtNanos = System.nanoTime()
-                Log.i(
-                    TAG,
-                    "LATENCY antrean: ${(uploadStartedAtNanos - queuedAtNanos) / 1_000_000} ms"
+                try {
+                    processPersistentAudioQueue()
+                } finally {
+                    persistentDrainScheduled.set(false)
+
+                    // Memeriksa kembali kemungkinan ada audio
+                    // yang masuk ketika proses antrean berakhir.
+                    synchronized(persistentDrainLock) {
+                        if (
+                            acceptingUploads.get() &&
+                            PersistentAudioStore.pendingCount(this) > 0
+                        ) {
+                            schedulePersistentDrain()
+                        }
+                    }
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            persistentDrainScheduled.set(false)
+            Log.w(TAG, "Executor menolak proses antrean", e)
+        } catch (e: Exception) {
+            persistentDrainScheduled.set(false)
+            Log.e(TAG, "Gagal menjadwalkan antrean permanen", e)
+        }
+    }
+
+    private fun processPersistentAudioQueue() {
+        while (acceptingUploads.get()) {
+            val pending = PersistentAudioStore.pendingFiles(this)
+            val file = pending.firstOrNull() ?: break
+
+            try {
+                val url = AppConfigStore
+                    .getWorkerUrl(this)
+                    .trim()
+                    .trimEnd('/')
+
+                val token = AppConfigStore.getToken(this)
+
+                if (url.isBlank() || token.isBlank()) {
+                    updateStatus("URL/TOKEN WORKER BELUM DIATUR")
+                    break
+                }
+
+                updateStatus(
+                    "MENERJEMAHKAN AUDIO (${pending.size} TERTUNDA)"
                 )
 
-                try {
-                    if (!acceptingUploads.get()) return@execute
+                val pcm = PersistentAudioStore.readAudio(file)
+                val wav = createWav(pcm)
 
-                    val url = AppConfigStore
-                        .getWorkerUrl(this)
-                        .trim()
-                        .trimEnd('/')
+                val started = System.nanoTime()
+                val response = sendAudioWithRetry(url, token, wav)
+                val elapsed = (System.nanoTime() - started) / 1_000_000
 
-                    val token = AppConfigStore.getToken(this)
+                Log.i(TAG, "Cloudflare selesai dalam ${elapsed} ms")
 
-                    if (url.isBlank() || token.isBlank()) {
-                        updateStatus("URL/TOKEN WORKER BELUM DIATUR")
-                        return@execute
-                    }
+                if (!acceptingUploads.get()) {
+                    // File tetap disimpan jika proses dihentikan.
+                    break
+                }
 
-                    updateStatus("MENGIRIM AUDIO KE CLOUDFLARE")
+                if (!response.optBoolean("ok", false)) {
+                    val error = response.optString(
+                        "error",
+                        "Pemrosesan audio gagal"
+                    )
 
-                    val wav = createWav(pcm)
-                    val cloudflareStartedAtNanos = System.nanoTime()
-                    val response = sendAudioWithRetry(url, token, wav)
-                    val cloudflareFinishedAtNanos = System.nanoTime()
+                    Log.e(TAG, "Worker error: $error")
+                    updateStatus("AUDIO TERTUNDA: $error")
+                    break
+                }
+
+                val translated = response.optString(
+                    "translated",
+                    ""
+                ).trim()
+
+                val original = response.optString(
+                    "original",
+                    ""
+                ).trim()
+
+                val language = response.optString(
+                    "detected_language",
+                    ""
+                ).trim()
+
+                if (language.isNotBlank() && language != "unknown") {
+                    val languageName = getLanguageName(language)
+
+                    getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .edit()
+                        .putString(
+                            KEY_LANGUAGE,
+                            "Bahasa $languageName terdeteksi"
+                        )
+                        .apply()
+
+                    Log.i(TAG, "Bahasa terdeteksi: $languageName")
+                }
+
+                if (translated.isNotBlank()) {
+                    // Simpan hasil terlebih dahulu.
+                    // File audio tidak boleh dihapus sebelum
+                    // hasil terjemahan tersimpan secara permanen.
+                    PersistentAudioStore.appendTranscript(
+                        this,
+                        file.name,
+                        original,
+                        translated,
+                        language
+                    )
 
                     Log.i(
                         TAG,
-                        "LATENCY Cloudflare: ${(cloudflareFinishedAtNanos - cloudflareStartedAtNanos) / 1_000_000} ms"
+                        "Terjemahan tersimpan: ${file.name}"
                     )
 
-                    // Jangan tampilkan hasil jika capture sudah dihentikan.
-                    if (!acceptingUploads.get()) return@execute
-
-                    if (!response.optBoolean("ok", false)) {
-                        val error = response.optString(
-                            "error",
-                            "Pemrosesan audio gagal"
-                        )
-
-                        Log.e(TAG, "Worker error: $error")
-                        updateStatus("WORKER: $error")
-                        return@execute
+                    if (!acceptingUploads.get()) {
+                        // Transkrip sudah aman. Audio masih
+                        // dipertahankan sampai proses berikutnya.
+                        break
                     }
-
-                    val translated = response.optString(
-                        "translated",
-                        ""
-                    ).trim()
-
-                    val original = response.optString(
-                        "original",
-                        ""
-                    ).trim()
-
-                    val language = response.optString(
-                        "detected_language",
-                        ""
-                    ).trim()
-
-                    if (language.isNotBlank() && language != "unknown") {
-                        val languageName = getLanguageName(language)
-
-                        getSharedPreferences(PREFS, MODE_PRIVATE)
-                            .edit()
-                            .putString(
-                                KEY_LANGUAGE,
-                                "Bahasa $languageName terdeteksi"
-                            )
-                            .apply()
-
-                        Log.i(
-                            TAG,
-                            "Bahasa terdeteksi: $languageName"
-                        )
-                    }
-
-                    if (translated.isBlank()) {
-                        updateStatus("TIDAK ADA UCAPAN TERDETEKSI")
-                        return@execute
-                    }
-
-                    Log.i(
-                        TAG,
-                        "Terjemahan diterima. Bahasa sumber: $language"
-                    )
 
                     showTranslatedSubtitle(translated)
                     speakTranslation(translated)
 
-                    updateStatus("TERJEMAHAN BERHASIL")
-
                     Log.d(TAG, "Teks asli: $original")
-                    Log.d(TAG, "Teks terjemahan: $translated")
-
-                } catch (e: Exception) {
-                    Log.e(TAG, "Pengiriman audio gagal", e)
-
-                    if (acceptingUploads.get()) {
-                        updateStatus("KONEKSI GAGAL: ${e.message}")
-                    }
+                    Log.d(TAG, "Terjemahan: $translated")
+                } else {
+                    // Jangan hapus audio jika Worker tidak menghasilkan teks.
+                    // Audio dipertahankan agar dapat diperiksa atau dicoba ulang.
+                    Log.w(
+                        TAG,
+                        "TERJEMAHAN KOSONG - AUDIO DIPERTAHANKAN: ${file.name}"
+                    )
+                    updateStatus(
+                        "AUDIO DIPERTAHANKAN - TERJEMAHAN KOSONG"
+                    )
+                    break
                 }
-            }
-            return true
-        } catch (e: RejectedExecutionException) {
-            Log.w(
-                TAG,
-                "Antrean audio penuh atau layanan sedang ditutup",
-                e
-            )
 
-            if (acceptingUploads.get()) {
-                updateStatus("POTONGAN AUDIO DILEWATI: ANTREAN PENUH")
-            }
-            return false
-        } catch (e: Exception) {
-            Log.e(TAG, "Tidak dapat menjadwalkan upload", e)
+                // Baru hapus setelah respons valid dan,
+                // jika ada ucapan, transkrip sudah tersimpan.
+                if (!PersistentAudioStore.deleteAudio(file)) {
+                    Log.e(TAG, "Gagal menghapus audio selesai: ${file.name}")
+                    updateStatus("HASIL TERSIMPAN - AUDIO PERLU PEMBERSIHAN")
+                    break
+                }
 
-            if (acceptingUploads.get()) {
-                updateStatus("GAGAL MENJADWALKAN AUDIO")
+                val remaining = PersistentAudioStore.pendingCount(this)
+
+                if (remaining > 0) {
+                    updateStatus(
+                        "TERJEMAHAN BERHASIL - SISA $remaining AUDIO"
+                    )
+                } else {
+                    updateStatus("TERJEMAHAN BERHASIL")
+                }
+
+            } catch (e: Exception) {
+                Log.e(
+                    TAG,
+                    "Pemrosesan audio tertunda: ${file.name}",
+                    e
+                )
+
+                if (acceptingUploads.get()) {
+                    updateStatus(
+                        "AUDIO TERTUNDA: ${PersistentAudioStore.pendingCount(this)}"
+                    )
+                }
+
+                // Jangan melompati file yang gagal.
+                // Urutan audio berikutnya harus tetap dijaga.
+                break
             }
-            return false
         }
+
+        val remaining = PersistentAudioStore.pendingCount(this)
+
+        Log.i(TAG, "Antrean permanen tersisa: $remaining")
     }
 
     private fun createWav(pcm: ByteArray): ByteArray {
@@ -947,6 +1084,7 @@ class AudioCaptureService : Service() {
         }
     }
 
+
     private fun speakTranslation(text: String) {
         mainHandler.post {
             if (
@@ -956,14 +1094,7 @@ class AudioCaptureService : Service() {
                 return@post
             }
 
-            if (text == lastSpokenText) return@post
             lastSpokenText = text
-
-            if (pendingTtsTexts.size >= MAX_PENDING_TTS) {
-                pendingTtsTexts.removeFirst()
-                Log.w(TAG, "Antrean TTS penuh; teks tertua dilewati")
-            }
-
             pendingTtsTexts.addLast(text)
 
             Log.d(
@@ -1021,38 +1152,25 @@ class AudioCaptureService : Service() {
             if (result == TextToSpeech.ERROR) {
                 activeTtsUtteranceId = null
                 ttsOutstandingCount = 0
-                Log.e(TAG, "TTS menolak ucapan: $utteranceId")
-                flushPendingTts()
+                pendingTtsTexts.addFirst(text)
+                ttsReady = false
+                Log.e(TAG, "TTS menolak ucapan; teks dipertahankan: $utteranceId")
             } else {
                 Log.d(TAG, "Ucapan dikirim ke TTS: $utteranceId")
             }
         } catch (e: Exception) {
             activeTtsUtteranceId = null
             ttsOutstandingCount = 0
-            Log.e(TAG, "TTS gagal membacakan terjemahan", e)
-            flushPendingTts()
+            pendingTtsTexts.addFirst(text)
+            ttsReady = false
+            Log.e(TAG, "TTS gagal; teks dipertahankan dalam antrean", e)
         }
     }
 
-    private fun submitFinalAudioChunk(pcm: ByteArray): Boolean {
-        // Capture thread adalah satu-satunya produsen setelah STOP diminta.
-        // Tunggu sampai ada ruang agar potongan terakhir tidak ditolak.
-        while (
-            acceptingUploads.get() &&
-            !uploadExecutor.isShutdown &&
-            uploadExecutor.queue.remainingCapacity() == 0
-        ) {
-            try {
-                Thread.sleep(50)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                Log.e(TAG, "Menunggu antrean audio terinterupsi")
-                return false
-            }
-        }
 
-        if (!acceptingUploads.get() || uploadExecutor.isShutdown) {
-            Log.e(TAG, "Antrean sudah ditutup sebelum audio terakhir dikirim")
+    private fun submitFinalAudioChunk(pcm: ByteArray): Boolean {
+        if (!acceptingUploads.get()) {
+            Log.e(TAG, "Tidak menerima audio terakhir")
             return false
         }
 
@@ -1142,8 +1260,8 @@ class AudioCaptureService : Service() {
         }
     }
 
+
     private fun waitForTtsAndFinalize(startTime: Long) {
-        // Jika TTS sudah siap, pastikan semua teks yang tertunda dikirim.
         flushPendingTts()
 
         val speaking = try {
@@ -1155,39 +1273,32 @@ class AudioCaptureService : Service() {
 
         val hasPending = pendingTtsTexts.isNotEmpty()
         val hasOutstanding = ttsOutstandingCount > 0
-        val elapsed = System.currentTimeMillis() - startTime
 
         if (
             (hasPending || hasOutstanding || speaking) &&
-            elapsed < 30000L
+            System.currentTimeMillis() - startTime >= 120000L
         ) {
-            mainHandler.postDelayed({
-                waitForTtsAndFinalize(startTime)
-            }, 250L)
+            Log.e(
+                TAG,
+                "Batas tunggu TTS tercapai. Teks tertunda: ${pendingTtsTexts.size}"
+            )
+            finishGracefulStop()
             return
         }
 
         if (hasPending || hasOutstanding || speaking) {
-            Log.w(
-                TAG,
-                "Batas waktu TTS tercapai. " +
-                    "Antrean=${pendingTtsTexts.size}, " +
-                    "ucapan aktif=$ttsOutstandingCount, speaking=$speaking"
+            updateStatus(
+                "MENUNGGU TTS - ${pendingTtsTexts.size} TERJEMAHAN"
             )
 
-            pendingTtsTexts.clear()
-            activeTtsUtteranceId = null
-            ttsOutstandingCount = 0
+            mainHandler.postDelayed({
+                waitForTtsAndFinalize(startTime)
+            }, 500L)
 
-            try {
-                textToSpeech?.stop()
-            } catch (e: Exception) {
-                Log.w(TAG, "Gagal menghentikan TTS", e)
-            }
-        } else {
-            Log.i(TAG, "Semua antrean TTS selesai.")
+            return
         }
 
+        Log.i(TAG, "Semua antrean TTS selesai.")
         finishGracefulStop()
     }
 
@@ -1235,7 +1346,17 @@ class AudioCaptureService : Service() {
             .putInt(KEY_LEVEL, 0)
             .apply()
 
-        updateStatus("BERHENTI")
+        val pendingAfterStop = PersistentAudioStore.pendingCount(this)
+
+        val pendingSpeech = pendingTtsTexts.size
+
+        if (pendingAfterStop > 0 || pendingSpeech > 0) {
+            updateStatus(
+                "BERHENTI - AUDIO TERTUNDA: $pendingAfterStop, TTS TERTUNDA: $pendingSpeech"
+            )
+        } else {
+            updateStatus("BERHENTI - SEMUA AUDIO DAN TTS SELESAI")
+        }
 
         if (Build.VERSION.SDK_INT >= 24) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1267,7 +1388,9 @@ class AudioCaptureService : Service() {
             }
         }
 
-        // Buang audio yang belum diproses.
+        // Audio permanen tidak dihapus.
+        // Hanya tugas RAM yang dibatalkan; file tetap tersedia
+        // untuk diproses pada sesi berikutnya.
         uploadExecutor.queue.clear()
 
         // Hentikan suara terjemahan yang sedang berjalan.

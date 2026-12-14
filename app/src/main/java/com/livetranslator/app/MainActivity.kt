@@ -220,6 +220,25 @@ class MainActivity : Activity() {
             )
         )
 
+        content.addView(space(12))
+
+        val transcriptButton = button(
+            "HASIL TERJEMAHAN",
+            Color.rgb(30, 115, 95)
+        )
+
+        transcriptButton.setOnClickListener {
+            startActivity(Intent(this, TranscriptActivity::class.java))
+        }
+
+        content.addView(
+            transcriptButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(52)
+            )
+        )
+
         content.addView(space(25))
         content.addView(label("JENDELA SUBTITLE MENGAMBANG", 15f, white, true))
         content.addView(space(8))
