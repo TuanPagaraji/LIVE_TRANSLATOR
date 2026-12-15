@@ -23,19 +23,20 @@ import android.os.Looper
 
 class MainActivity : Activity() {
 
-    private val bg = Color.rgb(8, 18, 35)
-    private val cardBg = Color.rgb(18, 34, 57)
-    private val blue = Color.rgb(35, 145, 255)
-    private val orange = Color.rgb(255, 157, 36)
-    private val white = Color.WHITE
-    private val muted = Color.rgb(165, 184, 207)
+    private val bg = Color.rgb(245, 248, 253)
+    private val cardBg = Color.WHITE
+    private val blue = Color.rgb(30, 105, 230)
+    private val red = Color.rgb(220, 65, 75)
+    private val green = Color.rgb(30, 145, 105)
+    private val dark = Color.rgb(30, 45, 65)
+    private val muted = Color.rgb(110, 125, 145)
+    private val border = Color.rgb(225, 232, 242)
 
     private lateinit var statusText: TextView
     private lateinit var detectedLanguageText: TextView
     private lateinit var levelText: TextView
     private lateinit var overlayStatusText: TextView
-    private lateinit var startButton: Button
-    private lateinit var stopButton: Button
+    private lateinit var captureButton: Button
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -44,6 +45,17 @@ class MainActivity : Activity() {
     private var awaitingOverlayPermission = false
     private var notificationPermissionHandled = false
 
+    private fun isCaptureActive(status: String): Boolean {
+        val value = status.trim().uppercase()
+
+        return value !in listOf(
+            "",
+            "SIAP",
+            "BERHENTI",
+            "BERHENTI - SEMUA AUDIO DAN TTS SELESAI"
+        ) && !value.startsWith("GAGAL:")
+    }
+
     private val refresh = object : Runnable {
         override fun run() {
             val prefs = getSharedPreferences(
@@ -51,10 +63,12 @@ class MainActivity : Activity() {
                 MODE_PRIVATE
             )
 
-            statusText.text = prefs.getString(
+            val currentStatus = prefs.getString(
                 AudioCaptureService.KEY_STATUS,
                 "SIAP"
-            )
+            ) ?: "SIAP"
+
+            statusText.text = currentStatus
 
             detectedLanguageText.text = prefs.getString(
                 AudioCaptureService.KEY_LANGUAGE,
@@ -75,15 +89,38 @@ class MainActivity : Activity() {
                 "BELUM AKTIF"
             )
 
+            updateCaptureButton(currentStatus)
+
             handler.postDelayed(this, 500)
         }
+    }
+
+    private fun updateCaptureButton(status: String) {
+        val active = isCaptureActive(status)
+
+        captureButton.text = if (active) {
+            "■  BERHENTI MENANGKAP AUDIO"
+        } else {
+            "▶  MULAI MENANGKAP AUDIO"
+        }
+
+        captureButton.background = rounded(
+            if (active) red else blue,
+            16
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.statusBarColor = bg
-        window.navigationBarColor = bg
+        window.statusBarColor = Color.rgb(245, 248, 253)
+        window.navigationBarColor = Color.rgb(245, 248, 253)
+
+        if (Build.VERSION.SDK_INT >= 23) {
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -94,38 +131,55 @@ class MainActivity : Activity() {
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(28), dp(22), dp(24))
+            setPadding(dp(20), dp(20), dp(20), dp(24))
         }
 
+        // HEADER
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(17), dp(17), dp(17), dp(17))
+            background = rounded(blue, 20)
         }
 
         val logo = TextView(this).apply {
             text = "A 文"
-            textSize = 23f
+            textSize = 21f
             gravity = Gravity.CENTER
-            setTextColor(white)
+            setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
-            background = rounded(blue, 18)
+            background = rounded(Color.rgb(65, 135, 245), 15)
         }
 
-        header.addView(logo, LinearLayout.LayoutParams(dp(58), dp(58)))
+        header.addView(logo, LinearLayout.LayoutParams(dp(53), dp(53)))
 
         val brand = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(13), 0, 0, 0)
         }
 
-        brand.addView(label("LIVE TRANSLATOR", 19f, white, true))
-        brand.addView(label("GLOBAL TALK", 11f, muted, true))
-        header.addView(brand)
+        brand.addView(label("LIVE TRANSLATOR", 19f, Color.WHITE, true))
+        brand.addView(label("GLOBAL TALK", 11f, Color.rgb(220, 235, 255), true))
+
+        header.addView(
+            brand,
+            LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        )
+
         content.addView(header)
+        content.addView(space(16))
 
-        content.addView(space(18))
+        // SETTINGS
+        val settingsButton = button(
+            "⚙  PENGATURAN KONEKSI CLOUDFLARE",
+            Color.rgb(230, 239, 253),
+            blue
+        )
 
-        val settingsButton = button("PENGATURAN KONEKSI CLOUDFLARE", blue)
         settingsButton.setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
@@ -134,16 +188,17 @@ class MainActivity : Activity() {
             settingsButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(50)
+                dp(48)
             )
         )
 
-        content.addView(space(30))
+        content.addView(space(26))
+
         content.addView(label("PENERJEMAH VIDEO", 12f, blue, true))
         content.addView(space(7))
-        content.addView(label("Pahami dunia", 30f, white, true))
-        content.addView(label("tanpa batas bahasa.", 30f, white, true))
-        content.addView(space(12))
+        content.addView(label("Pahami dunia", 29f, dark, true))
+        content.addView(label("tanpa batas bahasa.", 29f, dark, true))
+        content.addView(space(10))
 
         content.addView(label(
             "Tangkap suara video dan persiapkan terjemahan langsung dalam bahasa Indonesia.",
@@ -152,79 +207,87 @@ class MainActivity : Activity() {
             false
         ))
 
-        content.addView(space(25))
+        content.addView(space(22))
 
+        // STATUS CARD
         val statusCard = card()
+
         statusCard.addView(label("STATUS AUDIO CAPTURE", 12f, muted, true))
         statusCard.addView(space(12))
 
-        statusText = label("SIAP", 20f, orange, true)
+        statusText = label("SIAP", 19f, green, true)
         statusCard.addView(statusText)
 
-        statusCard.addView(space(12))
-        statusCard.addView(
-            label("BAHASA VIDEO", 12f, muted, true)
-        )
-        statusCard.addView(space(5))
+        statusCard.addView(space(17))
+        statusCard.addView(label("BAHASA VIDEO", 11f, muted, true))
+        statusCard.addView(space(6))
 
         detectedLanguageText = label(
             "Belum ada bahasa terdeteksi",
-            17f,
-            white,
+            16f,
+            dark,
             true
         )
         statusCard.addView(detectedLanguageText)
 
-        statusCard.addView(space(12))
-        levelText = label("Level Audio: 0%", 14f, white, true)
+        statusCard.addView(space(13))
+
+        levelText = label("Level Audio: 0%", 14f, dark, true)
         statusCard.addView(levelText)
 
-        statusCard.addView(space(14))
-        statusCard.addView(
-            label("STATUS FLOATING SUBTITLE", 12f, muted, true)
-        )
+        statusCard.addView(space(17))
+        statusCard.addView(label("STATUS FLOATING SUBTITLE", 11f, muted, true))
         statusCard.addView(space(6))
 
-        overlayStatusText = label("BELUM AKTIF", 14f, orange, true)
+        overlayStatusText = label("BELUM AKTIF", 14f, muted, true)
         statusCard.addView(overlayStatusText)
 
         content.addView(statusCard)
-        content.addView(space(18))
+        content.addView(space(17))
 
-        startButton = button("MULAI MENANGKAP AUDIO", blue)
-        startButton.setOnClickListener {
-            notificationPermissionHandled = false
-            requestAudioCapture()
+        // SATU TOMBOL MULAI / BERHENTI
+        captureButton = button(
+            "▶  MULAI MENANGKAP AUDIO",
+            blue,
+            Color.WHITE
+        )
+
+        captureButton.textSize = 14f
+
+        captureButton.setOnClickListener {
+            val prefs = getSharedPreferences(
+                AudioCaptureService.PREFS,
+                MODE_PRIVATE
+            )
+
+            val currentStatus = prefs.getString(
+                AudioCaptureService.KEY_STATUS,
+                "SIAP"
+            ) ?: "SIAP"
+
+            if (isCaptureActive(currentStatus)) {
+                stopCapture()
+            } else {
+                notificationPermissionHandled = false
+                requestAudioCapture()
+            }
         }
 
         content.addView(
-            startButton,
+            captureButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(54)
+                dp(58)
             )
         )
 
-        content.addView(space(10))
+        content.addView(space(11))
 
-        stopButton = button("BERHENTI", Color.rgb(160, 55, 65))
-        stopButton.setOnClickListener {
-            stopCapture()
-        }
-
-        content.addView(
-            stopButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(50)
-            )
-        )
-
-        content.addView(space(12))
-
+        // TRANSCRIPT
         val transcriptButton = button(
-            "HASIL TERJEMAHAN",
-            Color.rgb(30, 115, 95)
+            "▤  HASIL TERJEMAHAN",
+            green,
+            Color.WHITE
         )
 
         transcriptButton.setOnClickListener {
@@ -239,8 +302,10 @@ class MainActivity : Activity() {
             )
         )
 
-        content.addView(space(25))
-        content.addView(label("JENDELA SUBTITLE MENGAMBANG", 15f, white, true))
+        content.addView(space(26))
+
+        // FLOATING SUBTITLE
+        content.addView(label("JENDELA SUBTITLE MENGAMBANG", 16f, dark, true))
         content.addView(space(8))
 
         content.addView(label(
@@ -254,6 +319,7 @@ class MainActivity : Activity() {
 
         val overlayTestButton = button(
             "UJI JENDELA MENGAMBANG",
+            Color.rgb(230, 239, 253),
             blue
         )
 
@@ -265,7 +331,7 @@ class MainActivity : Activity() {
             overlayTestButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(52)
+                dp(49)
             )
         )
 
@@ -273,7 +339,8 @@ class MainActivity : Activity() {
 
         val updateOverlayButton = button(
             "PERBARUI CONTOH SUBTITLE",
-            Color.rgb(35, 105, 145)
+            Color.rgb(230, 239, 253),
+            blue
         )
 
         updateOverlayButton.setOnClickListener {
@@ -284,7 +351,7 @@ class MainActivity : Activity() {
             updateOverlayButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(48)
+                dp(47)
             )
         )
 
@@ -292,7 +359,8 @@ class MainActivity : Activity() {
 
         val hideOverlayButton = button(
             "SEMBUNYIKAN SUBTITLE",
-            Color.rgb(105, 75, 95)
+            Color.rgb(245, 235, 238),
+            red
         )
 
         hideOverlayButton.setOnClickListener {
@@ -303,12 +371,14 @@ class MainActivity : Activity() {
             hideOverlayButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(48)
+                dp(47)
             )
         )
 
-        content.addView(space(25))
-        content.addView(label("FITUR PENERJEMAH", 15f, white, true))
+        content.addView(space(26))
+
+        // FEATURES
+        content.addView(label("FITUR PENERJEMAH", 16f, dark, true))
         content.addView(space(12))
 
         content.addView(feature(
@@ -317,23 +387,23 @@ class MainActivity : Activity() {
             "Menangkap audio aplikasi yang mengizinkan playback capture."
         ))
 
-        content.addView(space(9))
+        content.addView(space(10))
 
         content.addView(feature(
             "02",
             "Speech Recognition",
-            "Tahap berikutnya: mengenali ucapan dan bahasa."
+            "Mengenali ucapan dan bahasa dari audio yang ditangkap."
         ))
 
-        content.addView(space(9))
+        content.addView(space(10))
 
         content.addView(feature(
             "03",
             "Translation & Subtitle",
-            "Tahap berikutnya: menerjemahkan dan menampilkan subtitle."
+            "Memproses terjemahan dan menampilkan subtitle."
         ))
 
-        content.addView(space(30))
+        content.addView(space(25))
 
         val footer = label(
             "Dibuat : Tumpal Tambunan",
@@ -354,7 +424,6 @@ class MainActivity : Activity() {
     }
 
     private fun testFloatingSubtitle() {
-
         if (!Settings.canDrawOverlays(this)) {
             statusText.text = "MEMERLUKAN IZIN OVERLAY"
 
@@ -382,7 +451,6 @@ class MainActivity : Activity() {
     }
 
     private fun updateFloatingSubtitle() {
-
         if (!Settings.canDrawOverlays(this)) {
             testFloatingSubtitle()
             return
@@ -403,7 +471,6 @@ class MainActivity : Activity() {
     }
 
     private fun hideFloatingSubtitle() {
-
         val intent = Intent(
             this,
             FloatingSubtitleService::class.java
@@ -430,7 +497,6 @@ class MainActivity : Activity() {
     }
 
     private fun requestAudioCapture() {
-
         if (!Settings.canDrawOverlays(this)) {
             awaitingOverlayPermission = true
             statusText.text = "MEMERLUKAN IZIN OVERLAY"
@@ -495,7 +561,6 @@ class MainActivity : Activity() {
         if (requestCode != REQUEST_CAPTURE) return
 
         if (resultCode == RESULT_OK && data != null) {
-
             val serviceIntent = Intent(
                 this,
                 AudioCaptureService::class.java
@@ -520,7 +585,6 @@ class MainActivity : Activity() {
             }
 
             statusText.text = "MEMULAI AUDIO CAPTURE"
-
         } else {
             statusText.text = "IZIN AUDIO DIBATALKAN"
         }
@@ -549,7 +613,6 @@ class MainActivity : Activity() {
                         "NOTIFIKASI DITOLAK - AUDIO TETAP DAPAT DIMULAI"
                 }
 
-                // Lanjutkan alur meskipun izin notifikasi ditolak.
                 requestAudioCapture()
             }
 
@@ -567,7 +630,6 @@ class MainActivity : Activity() {
     }
 
     private fun stopCapture() {
-
         val intent = Intent(
             this,
             AudioCaptureService::class.java
@@ -584,7 +646,6 @@ class MainActivity : Activity() {
         title: String,
         description: String
     ): View {
-
         val box = card()
 
         val row = LinearLayout(this).apply {
@@ -594,11 +655,11 @@ class MainActivity : Activity() {
 
         val badge = TextView(this).apply {
             text = number
-            textSize = 15f
+            textSize = 14f
             gravity = Gravity.CENTER
-            setTextColor(white)
+            setTextColor(blue)
             typeface = Typeface.DEFAULT_BOLD
-            background = rounded(Color.rgb(30, 75, 125), 13)
+            background = rounded(Color.rgb(230, 239, 253), 13)
         }
 
         row.addView(
@@ -611,7 +672,7 @@ class MainActivity : Activity() {
             setPadding(dp(13), 0, 0, 0)
         }
 
-        texts.addView(label(title, 16f, white, true))
+        texts.addView(label(title, 15f, dark, true))
         texts.addView(space(5))
         texts.addView(label(description, 12f, muted, false))
 
@@ -632,21 +693,24 @@ class MainActivity : Activity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(18), dp(18), dp(18))
-            background = rounded(cardBg, 20)
+            background = rounded(cardBg, 19)
+            elevation = dp(2).toFloat()
         }
     }
 
     private fun button(
         textValue: String,
-        color: Int
+        backgroundColor: Int,
+        textColor: Int
     ): Button {
-
         return Button(this).apply {
             text = textValue
-            textSize = 13f
+            textSize = 12f
             isAllCaps = false
-            setTextColor(white)
-            background = rounded(color, 16)
+            setTextColor(textColor)
+            typeface = Typeface.DEFAULT_BOLD
+            background = rounded(backgroundColor, 15)
+            stateListAnimator = null
         }
     }
 
@@ -656,7 +720,6 @@ class MainActivity : Activity() {
         color: Int,
         bold: Boolean
     ): TextView {
-
         return TextView(this).apply {
             text = textValue
             textSize = size
@@ -678,7 +741,6 @@ class MainActivity : Activity() {
         color: Int,
         radius: Int
     ): GradientDrawable {
-
         return GradientDrawable().apply {
             setColor(color)
             cornerRadius = dp(radius).toFloat()
@@ -686,9 +748,7 @@ class MainActivity : Activity() {
     }
 
     private fun dp(value: Int): Int {
-        return (
-            value * resources.displayMetrics.density
-        ).toInt()
+        return (value * resources.displayMetrics.density).toInt()
     }
 
     override fun onDestroy() {
