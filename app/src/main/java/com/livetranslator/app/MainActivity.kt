@@ -23,6 +23,8 @@ import android.os.Looper
 
 class MainActivity : Activity() {
 
+    private var stopRequestedByUser = false
+
     private val bg = Color.rgb(245, 248, 253)
     private val cardBg = Color.WHITE
     private val blue = Color.rgb(30, 105, 230)
@@ -96,7 +98,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateCaptureButton(status: String) {
-        val active = isCaptureActive(status)
+        val active = !stopRequestedByUser && isCaptureActive(status)
 
         captureButton.text = if (active) {
             "■  BERHENTI MENANGKAP AUDIO"
@@ -265,9 +267,12 @@ class MainActivity : Activity() {
                 "SIAP"
             ) ?: "SIAP"
 
-            if (isCaptureActive(currentStatus)) {
+            if (!stopRequestedByUser && isCaptureActive(currentStatus)) {
+                stopRequestedByUser = true
+                updateCaptureButton("BERHENTI")
                 stopCapture()
             } else {
+                stopRequestedByUser = false
                 notificationPermissionHandled = false
                 requestAudioCapture()
             }
