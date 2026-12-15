@@ -30,13 +30,7 @@ function mockEnv(options = {}) {
                 }
 
                 return options.translationResult ?? {
-                    choices: [
-                        {
-                            message: {
-                                content: "Halo dunia"
-                            }
-                        }
-                    ]
+                    translated_text: "Halo dunia"
                 };
             }
         }
@@ -287,97 +281,6 @@ test("Terjemahan langsung berhasil", async () => {
     assert.equal(response.status, 200);
     assert.equal(body.translated, "Halo dunia");
     assert.equal(calls.length, 1);
-});
-
-
-test("Konteks bahasa yang sama diteruskan ke terjemahan", async () => {
-    const { env, calls } = mockEnv();
-
-    const context = Buffer.from(JSON.stringify([
-        {
-            language: "english",
-            original: "We are discussing the project."
-        },
-        {
-            language: "english",
-            original: "The next step is testing."
-        }
-    ])).toString("base64");
-
-    const response = await worker.fetch(
-        request("/process", {
-            headers: {
-                "Content-Type": "application/json",
-                "X-Translation-Context": context
-            },
-            body: JSON.stringify({ audio: "AQIDBA==" })
-        }),
-        env
-    );
-
-    assert.equal(response.status, 200);
-
-    const prompt = calls[1].input.messages[1].content;
-
-    assert.match(prompt, /We are discussing the project/);
-    assert.match(prompt, /The next step is testing/);
-    assert.match(prompt, /ONLY this current audio chunk/);
-    assert.match(prompt, /Do not translate, repeat, or include/);
-});
-
-test("Konteks bahasa berbeda tidak diteruskan", async () => {
-    const { env, calls } = mockEnv();
-
-    const context = Buffer.from(JSON.stringify([
-        {
-            language: "russian",
-            original: "Это русский текст."
-        },
-        {
-            language: "english",
-            original: "This is English context."
-        }
-    ])).toString("base64");
-
-    const response = await worker.fetch(
-        request("/process", {
-            headers: {
-                "Content-Type": "application/json",
-                "X-Translation-Context": context
-            },
-            body: JSON.stringify({ audio: "AQIDBA==" })
-        }),
-        env
-    );
-
-    assert.equal(response.status, 200);
-
-    const prompt = calls[1].input.messages[1].content;
-
-    assert.match(prompt, /This is English context/);
-    assert.doesNotMatch(prompt, /Это русский текст/);
-});
-
-test("Konteks rusak diabaikan tanpa menggagalkan audio", async () => {
-    const { env, calls } = mockEnv();
-
-    const response = await worker.fetch(
-        request("/process", {
-            headers: {
-                "Content-Type": "application/json",
-                "X-Translation-Context": "%%%invalid-base64%%%"
-            },
-            body: JSON.stringify({ audio: "AQIDBA==" })
-        }),
-        env
-    );
-
-    assert.equal(response.status, 200);
-
-    const prompt = calls[1].input.messages[1].content;
-
-    assert.match(prompt, /ONLY this current audio chunk/);
-    assert.doesNotMatch(prompt, /Previous dialogue context/);
 });
 
 test("Teks kosong mengembalikan 400", async () => {

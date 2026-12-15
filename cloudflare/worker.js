@@ -3,7 +3,7 @@ const MAX_TEXT_LENGTH = 10000;
 const MAX_JSON_AUDIO_BODY_BYTES = 4 * 1024 * 1024 + 65536;
 
 const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
-const TRANSLATION_MODEL = "@cf/zai-org/glm-4.7-flash";
+const TRANSLATION_MODEL = "@cf/meta/m2m100-1.2b";
 
 class HttpError extends Error {
     constructor(message, status = 400) {
@@ -20,7 +20,7 @@ function json(data, status = 200) {
             "Content-Type": "application/json; charset=utf-8",
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Translation-Context",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS"
         }
     });
@@ -314,12 +314,7 @@ async function transcribeAudio(audio, env) {
                 audio: base64FromBytes(audio),
                 task: "transcribe",
                 vad_filter: true,
-                beam_size: 5,
-                condition_on_previous_text: false,
-                initial_prompt:
-                    "Natural conversational speech. " +
-                    "Preserve proper names, people's titles, " +
-                    "geographical names and complete spoken words."
+                condition_on_previous_text: false
             }
         );
     } catch (error) {
@@ -359,130 +354,39 @@ async function transcribeAudio(audio, env) {
     };
 }
 
-
-
-function readTranslationContext(request, sourceLang) {
-    const encoded = request.headers.get("X-Translation-Context");
-
-    if (!encoded || encoded.length > 12000) {
-        return "";
-    }
-
-    try {
-        const binary = atob(encoded);
-        const bytes = Uint8Array.from(
-            binary,
-            character => character.charCodeAt(0)
-        );
-
-        const parsed = JSON.parse(
-            new TextDecoder().decode(bytes)
-        );
-
-        if (!Array.isArray(parsed)) return "";
-
-        const matching = parsed
-            .filter(item =>
-                item &&
-                typeof item.original === "string" &&
-                item.original.trim() &&
-                normalizeSourceLanguage(item.language) === sourceLang
-            )
-            .slice(-4);
-
-        let remaining = 1000;
-        const selected = [];
-
-        for (const item of matching.reverse()) {
-            if (remaining <= 0) break;
-
-            const text = item.original.trim().slice(0, remaining);
-            if (!text) continue;
-
-            selected.push(text);
-            remaining -= text.length;
-        }
-
-        return selected.reverse().join("\n");
-    } catch (error) {
-        console.warn("TRANSLATION CONTEXT IGNORED:", error);
-        return "";
-    }
-}
-
-async function translateText(text, env, sourceLang, context = "") {
+async function translateText(text, env, sourceLang) {
     let result;
 
     try {
         result = await env.AI.run(
             TRANSLATION_MODEL,
             {
-                messages: [
-                    {
-                        role: "system",
-                        content:
-                            "You are a professional multilingual translator. " +
-                            "Translate the user's source text into natural, " +
-                            "accurate Indonesian. Preserve the exact meaning, " +
-                            "names, titles, places, numbers and terminology. " +
-                            "Do not summarize, explain, add information, or " +
-                            "guess missing words. If the source is a sentence " +
-                            "fragment, translate only that fragment naturally. " +
-                            "Preserve emotion and punctuation. Return only " +
-                            "the Indonesian translation."
-                    },
-                    {
-                        role: "user",
-                        content:
-                            "Source language code: " + sourceLang +
-                            "\nTarget language: Indonesian" +
-                            (context
-                                ? "\n\nPrevious dialogue context (same source language, for reference only):\n" + context +
-                                  "\n\nUse the previous dialogue only to understand continuity, references, and grammar. " +
-                                  "Do not translate, repeat, or include the previous dialogue in your answer."
-                                : "") +
-                            "\n\nTranslate ONLY this current audio chunk faithfully:\n" + text
-                    }
-                ],
-                temperature: 0.1,
-                max_completion_tokens: 512
+                text,
+                source_lang: sourceLang,
+                target_lang: "id"
             }
         );
     } catch (error) {
-        console.error("GLM TRANSLATION ERROR:", error);
+        console.error("TRANSLATION ERROR:", error);
         throw new HttpError(
             "Layanan penerjemahan sedang mengalami masalah.",
             502
         );
     }
 
-    let translated = "";
-
     if (
-        result &&
-        Array.isArray(result.choices) &&
-        result.choices.length > 0
+        !result ||
+        typeof result !== "object" ||
+        typeof result.translated_text !== "string" ||
+        !result.translated_text.trim()
     ) {
-        translated = result.choices[0]?.message?.content || "";
-    }
-
-    if (!translated && typeof result?.response === "string") {
-        translated = result.response;
-    }
-
-    translated = String(translated || "")
-        .replace(/^```(?:text)?\s*/i, "")
-        .replace(/\s*```$/, "")
-        .trim();
-
-    if (!translated) {
         throw new HttpError(
-            "Respons penerjemahan kosong.",
+            "Respons penerjemahan tidak valid atau kosong.",
             502
         );
     }
 
-    return translated;
+    return result.translated_text.trim();
 }
 
 function corsPreflight() {
@@ -490,7 +394,7 @@ function corsPreflight() {
         status: 204,
         headers: {
             "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Translation-Context",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Max-Age": "86400"
         }
@@ -615,15 +519,10 @@ export default {
                     }, 422);
                 }
 
-                const translationContext = path === "/process"
-                    ? readTranslationContext(request, sourceLang)
-                    : "";
-
                 const translated = await translateText(
                     transcription.text,
                     env,
-                    sourceLang,
-                    translationContext
+                    sourceLang
                 );
 
                 return json({
