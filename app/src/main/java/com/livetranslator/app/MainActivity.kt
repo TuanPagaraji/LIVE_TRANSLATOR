@@ -35,6 +35,7 @@ class MainActivity : Activity() {
     private val border = Color.rgb(225, 232, 242)
 
     private lateinit var statusText: TextView
+    private lateinit var recordingStatusText: TextView
     private lateinit var detectedLanguageText: TextView
     private lateinit var levelText: TextView
     private lateinit var overlayStatusText: TextView
@@ -52,15 +53,49 @@ class MainActivity : Activity() {
     private var awaitingOverlayPermission = false
     private var notificationPermissionHandled = false
 
-    private fun isCaptureActive(status: String): Boolean {
-        val value = status.trim().uppercase()
+    private fun updateCaptureButton(
+        recordingState: String,
+        processingState: String
+    ) {
+        val canStart =
+            recordingState == AudioCaptureService.RECORDING_IDLE ||
+            recordingState == AudioCaptureService.RECORDING_STOPPED
 
-        return value !in listOf(
-            "",
-            "SIAP",
-            "BERHENTI",
-            "BERHENTI - SEMUA AUDIO DAN TTS SELESAI"
-        ) && !value.startsWith("GAGAL:")
+        val isRecording =
+            recordingState == AudioCaptureService.RECORDING_ACTIVE
+
+        val waiting =
+            canStart && processingState != AudioCaptureService.PROCESSING_IDLE
+
+        captureButton.isEnabled = when {
+            isRecording -> true
+            canStart && !waiting -> true
+            else -> false
+        }
+
+        captureButton.text = when {
+            recordingState == AudioCaptureService.RECORDING_STARTING ->
+                "MENYIAPKAN PEREKAMAN..."
+
+            recordingState == AudioCaptureService.RECORDING_STOPPING ->
+                "MENGHENTIKAN PEREKAMAN..."
+
+            isRecording ->
+                "■  BERHENTI MENANGKAP AUDIO"
+
+            waiting ->
+                "MEMPROSES AUDIO..."
+
+            else ->
+                "▶  MULAI MENANGKAP AUDIO"
+        }
+
+        captureButton.background = rounded(
+            if (isRecording) red else blue,
+            16
+        )
+
+        captureButton.alpha = if (captureButton.isEnabled) 1f else 0.6f
     }
 
     private val refresh = object : Runnable {
@@ -75,7 +110,47 @@ class MainActivity : Activity() {
                 "SIAP"
             ) ?: "SIAP"
 
+            val recordingState = prefs.getString(
+                AudioCaptureService.KEY_RECORDING_STATE,
+                AudioCaptureService.RECORDING_IDLE
+            ) ?: AudioCaptureService.RECORDING_IDLE
+
+            val processingState = prefs.getString(
+                AudioCaptureService.KEY_PROCESSING_STATE,
+                AudioCaptureService.PROCESSING_IDLE
+            ) ?: AudioCaptureService.PROCESSING_IDLE
+
             statusText.text = currentStatus
+
+            recordingStatusText.text = when (recordingState) {
+                AudioCaptureService.RECORDING_STARTING ->
+                    "MENYIAPKAN PEREKAMAN"
+
+                AudioCaptureService.RECORDING_ACTIVE ->
+                    "MEREKAM AUDIO"
+
+                AudioCaptureService.RECORDING_STOPPING ->
+                    "MENGHENTIKAN PEREKAMAN"
+
+                AudioCaptureService.RECORDING_STOPPED ->
+                    "RECORDING SELESAI"
+
+                else ->
+                    "SIAP MEREKAM"
+            }
+
+            recordingStatusText.setTextColor(
+                when (recordingState) {
+                    AudioCaptureService.RECORDING_ACTIVE ->
+                        red
+
+                    AudioCaptureService.RECORDING_STOPPING ->
+                        Color.rgb(220, 145, 35)
+
+                    else ->
+                        green
+                }
+            )
 
             detectedLanguageText.text = prefs.getString(
                 AudioCaptureService.KEY_LANGUAGE,
@@ -96,31 +171,20 @@ class MainActivity : Activity() {
                 "BELUM AKTIF"
             )
 
-            updateCaptureButton(currentStatus)
+            updateCaptureButton(recordingState, processingState)
 
             val sourceButtonsEnabled =
-                !isCaptureActive(currentStatus)
+                recordingState == AudioCaptureService.RECORDING_IDLE ||
+                recordingState == AudioCaptureService.RECORDING_STOPPED
 
             microphoneButton.isEnabled = sourceButtonsEnabled
             internalAudioButton.isEnabled = sourceButtonsEnabled
 
+            microphoneButton.alpha = if (sourceButtonsEnabled) 1f else 0.55f
+            internalAudioButton.alpha = if (sourceButtonsEnabled) 1f else 0.55f
+
             handler.postDelayed(this, 500)
         }
-    }
-
-    private fun updateCaptureButton(status: String) {
-        val active = !stopRequestedByUser && isCaptureActive(status)
-
-        captureButton.text = if (active) {
-            "■  BERHENTI MENANGKAP AUDIO"
-        } else {
-            "▶  MULAI MENANGKAP AUDIO"
-        }
-
-        captureButton.background = rounded(
-            if (active) red else blue,
-            16
-        )
     }
 
     private fun updateAudioSourceButtons() {
@@ -291,10 +355,17 @@ class MainActivity : Activity() {
         // STATUS CARD
         val statusCard = card()
 
-        statusCard.addView(label("STATUS AUDIO CAPTURE", 12f, muted, true))
-        statusCard.addView(space(12))
+        statusCard.addView(label("STATUS PEREKAMAN", 12f, muted, true))
+        statusCard.addView(space(7))
 
-        statusText = label("SIAP", 19f, green, true)
+        recordingStatusText = label("SIAP MEREKAM", 19f, green, true)
+        statusCard.addView(recordingStatusText)
+
+        statusCard.addView(space(15))
+        statusCard.addView(label("STATUS PEMROSESAN", 11f, muted, true))
+        statusCard.addView(space(6))
+
+        statusText = label("SIAP", 15f, dark, true)
         statusCard.addView(statusText)
 
         statusCard.addView(space(17))
@@ -407,19 +478,51 @@ class MainActivity : Activity() {
                 MODE_PRIVATE
             )
 
-            val currentStatus = prefs.getString(
-                AudioCaptureService.KEY_STATUS,
-                "SIAP"
-            ) ?: "SIAP"
+            val recordingState = prefs.getString(
+                AudioCaptureService.KEY_RECORDING_STATE,
+                AudioCaptureService.RECORDING_IDLE
+            ) ?: AudioCaptureService.RECORDING_IDLE
 
-            if (!stopRequestedByUser && isCaptureActive(currentStatus)) {
-                stopRequestedByUser = true
-                updateCaptureButton("BERHENTI")
-                stopCapture()
-            } else {
-                stopRequestedByUser = false
-                notificationPermissionHandled = false
-                requestAudioCapture()
+            val processingState = prefs.getString(
+                AudioCaptureService.KEY_PROCESSING_STATE,
+                AudioCaptureService.PROCESSING_IDLE
+            ) ?: AudioCaptureService.PROCESSING_IDLE
+
+            when (recordingState) {
+                AudioCaptureService.RECORDING_ACTIVE -> {
+                    stopRequestedByUser = true
+                    prefs.edit()
+                        .putString(
+                            AudioCaptureService.KEY_RECORDING_STATE,
+                            AudioCaptureService.RECORDING_STOPPING
+                        )
+                        .apply()
+                    updateCaptureButton(
+                        AudioCaptureService.RECORDING_STOPPING,
+                        processingState
+                    )
+                    stopCapture()
+                }
+
+                AudioCaptureService.RECORDING_STARTING,
+                AudioCaptureService.RECORDING_STOPPING -> {
+                    // Tunggu perubahan status dari service.
+                }
+
+                else -> {
+                    val canStart =
+                        recordingState == AudioCaptureService.RECORDING_IDLE ||
+                        recordingState == AudioCaptureService.RECORDING_STOPPED
+
+                    if (
+                        canStart &&
+                        processingState == AudioCaptureService.PROCESSING_IDLE
+                    ) {
+                        stopRequestedByUser = false
+                        notificationPermissionHandled = false
+                        requestAudioCapture()
+                    }
+                }
             }
         }
 
@@ -803,7 +906,7 @@ class MainActivity : Activity() {
         }
 
         startService(intent)
-        statusText.text = "MENGHENTIKAN AUDIO"
+        statusText.text = "MENYELESAIKAN AUDIO TERAKHIR"
     }
 
     private fun feature(

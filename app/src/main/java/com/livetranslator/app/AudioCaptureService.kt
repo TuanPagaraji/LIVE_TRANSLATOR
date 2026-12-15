@@ -60,6 +60,19 @@ class AudioCaptureService : Service() {
         const val KEY_LANGUAGE = "detected_language"
         const val KEY_AUDIO_SOURCE = "audio_source"
 
+        const val KEY_RECORDING_STATE = "recording_state"
+        const val KEY_PROCESSING_STATE = "processing_state"
+
+        const val RECORDING_IDLE = "IDLE"
+        const val RECORDING_STARTING = "STARTING"
+        const val RECORDING_ACTIVE = "RECORDING"
+        const val RECORDING_STOPPING = "STOPPING"
+        const val RECORDING_STOPPED = "STOPPED"
+
+        const val PROCESSING_IDLE = "IDLE"
+        const val PROCESSING_ACTIVE = "ACTIVE"
+        const val PROCESSING_DRAINING = "DRAINING"
+
         private const val CHANNEL_ID = "live_translator_capture"
         private const val NOTIFICATION_ID = 1001
         private const val TAG = "LiveTranslatorAudio"
@@ -259,6 +272,9 @@ class AudioCaptureService : Service() {
                             "Data izin MediaProjection tidak valid"
                         )
                     }
+
+                    updateRecordingState(RECORDING_STARTING)
+                    updateProcessingState(PROCESSING_ACTIVE)
 
                     startCapture(resultCode, data, audioSource)
 
@@ -462,12 +478,17 @@ class AudioCaptureService : Service() {
             running.set(true)
             updateStatus("MENANGKAP AUDIO")
 
-            captureThread = Thread {
+            // Status diperbarui setelah AudioRecord benar-benar aktif,
+            // tetapi sebelum capture thread mulai berjalan.
+            updateRecordingState(RECORDING_ACTIVE)
+
+            val thread = Thread {
                 captureLoop(bufferSize / 2)
-            }.apply {
-                name = "LiveTranslatorCapture"
-                start()
             }
+
+            thread.name = "LiveTranslatorCapture"
+            captureThread = thread
+            thread.start()
 
             Log.i(TAG, "Audio capture berhasil dimulai")
 
@@ -615,6 +636,14 @@ class AudioCaptureService : Service() {
                 // Staging dipertahankan jika finalisasi gagal.
                 Log.e(TAG, "Gagal memfinalisasi audio terakhir", e)
             }
+
+            // Audio terakhir sudah difinalisasi atau staging
+            // dipertahankan jika finalisasi gagal.
+            // Lepaskan perangkat sebelum menunggu upload dan TTS.
+            releaseCaptureResources()
+            updateRecordingState(RECORDING_STOPPED)
+
+            Log.i(TAG, "Perekaman selesai; perangkat audio dilepas")
 
             beginUploadDrain()
             return
@@ -1244,6 +1273,7 @@ class AudioCaptureService : Service() {
             return
         }
 
+        updateRecordingState(RECORDING_STOPPING)
         updateStatus("MENYELESAIKAN AUDIO TERAKHIR")
 
         running.set(false)
@@ -1258,6 +1288,9 @@ class AudioCaptureService : Service() {
             } catch (e: Exception) {
                 Log.w(TAG, "AudioRecord sudah berhenti atau gagal dihentikan", e)
             }
+
+            releaseCaptureResources()
+            updateRecordingState(RECORDING_STOPPED)
 
             beginUploadDrain()
             return
@@ -1286,6 +1319,7 @@ class AudioCaptureService : Service() {
             return
         }
 
+        updateProcessingState(PROCESSING_DRAINING)
         updateStatus("MENUNGGU HASIL TERJEMAHAN")
 
         // Tidak menerima tugas baru setelah seluruh potongan audio dikirim.
@@ -1377,23 +1411,8 @@ class AudioCaptureService : Service() {
         }
         captureThread = null
 
-        val recorder = audioRecord
-        audioRecord = null
-
-        try {
-            recorder?.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "AudioRecord release", e)
-        }
-
-        val oldProjection = projection
-        projection = null
-
-        try {
-            oldProjection?.stop()
-        } catch (e: Exception) {
-            Log.w(TAG, "MediaProjection stop", e)
-        }
+        releaseCaptureResources()
+        updateRecordingState(RECORDING_STOPPED)
 
         try {
             stopService(
@@ -1427,6 +1446,9 @@ class AudioCaptureService : Service() {
             stopForeground(true)
         }
 
+        updateRecordingState(RECORDING_STOPPED)
+        updateProcessingState(PROCESSING_IDLE)
+
         gracefulShutdownCompleted.set(true)
 
         Log.i(TAG, "Graceful shutdown selesai")
@@ -1438,6 +1460,7 @@ class AudioCaptureService : Service() {
         stopProjection: Boolean = true,
         updateStatus: Boolean = true
     ) {
+        updateRecordingState(RECORDING_STOPPING)
         running.set(false)
         acceptingUploads.set(false)
 
@@ -1472,7 +1495,6 @@ class AudioCaptureService : Service() {
         }
 
         val recorder = audioRecord
-        audioRecord = null
 
         try {
             recorder?.stop()
@@ -1491,22 +1513,9 @@ class AudioCaptureService : Service() {
             }
         }
 
-        try {
-            recorder?.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "AudioRecord release", e)
-        }
-
-        val oldProjection = projection
-        projection = null
-
-        if (stopProjection) {
-            try {
-                oldProjection?.stop()
-            } catch (e: Exception) {
-                Log.w(TAG, "MediaProjection stop", e)
-            }
-        }
+        releaseCaptureResources(stopProjection)
+        updateRecordingState(RECORDING_STOPPED)
+        updateProcessingState(PROCESSING_IDLE)
 
         getSharedPreferences(PREFS, MODE_PRIVATE)
             .edit()
@@ -1582,6 +1591,44 @@ class AudioCaptureService : Service() {
             .edit()
             .putString(KEY_STATUS, value)
             .apply()
+    }
+
+    private fun updateRecordingState(value: String) {
+        getSharedPreferences(PREFS, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RECORDING_STATE, value)
+            .apply()
+    }
+
+    private fun updateProcessingState(value: String) {
+        getSharedPreferences(PREFS, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PROCESSING_STATE, value)
+            .apply()
+    }
+
+    private fun releaseCaptureResources(
+        stopProjection: Boolean = true
+    ) {
+        val recorder = audioRecord
+        audioRecord = null
+
+        try {
+            recorder?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioRecord release", e)
+        }
+
+        val oldProjection = projection
+        projection = null
+
+        if (stopProjection) {
+            try {
+                oldProjection?.stop()
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaProjection stop", e)
+            }
+        }
     }
 
     override fun onDestroy() {

@@ -15,6 +15,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.widget.Toast
 
@@ -28,10 +30,12 @@ class TranscriptActivity : Activity() {
 
     private lateinit var content: LinearLayout
     private lateinit var summary: TextView
+    private lateinit var repairButton: Button
 
     private val refreshHandler = Handler(Looper.getMainLooper())
     private var lastRecordCount = -1
     private var lastPendingCount = -1
+    private var lastProcessingState = ""
 
     private val refreshTask = object : Runnable {
         override fun run() {
@@ -110,6 +114,25 @@ class TranscriptActivity : Activity() {
 
         root.addView(space(12))
 
+        repairButton = button(
+            "MENUNGGU SEMUA TERJEMAHAN...",
+            Color.rgb(45, 105, 145)
+        )
+
+        repairButton.setOnClickListener {
+            repairTranslationWithChatGPT()
+        }
+
+        root.addView(
+            repairButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(50)
+            )
+        )
+
+        root.addView(space(8))
+
         val clearButton = button("BERSIHKAN HASIL TERJEMAHAN", Color.rgb(190, 55, 55))
         clearButton.setOnClickListener {
             AlertDialog.Builder(this)
@@ -176,16 +199,45 @@ class TranscriptActivity : Activity() {
         val records = PersistentAudioStore.readTranscript(this)
         val pending = PersistentAudioStore.pendingCount(this)
 
+        val prefs = getSharedPreferences(
+            AudioCaptureService.PREFS,
+            MODE_PRIVATE
+        )
+
+        val processingState = prefs.getString(
+            AudioCaptureService.KEY_PROCESSING_STATE,
+            AudioCaptureService.PROCESSING_IDLE
+        ) ?: AudioCaptureService.PROCESSING_IDLE
+
+        val hasTranslation = records.any {
+            it.optString("translated", "").isNotBlank()
+        }
+
+        val canRepair =
+            processingState == AudioCaptureService.PROCESSING_IDLE &&
+            pending == 0 &&
+            hasTranslation
+
+        repairButton.isEnabled = canRepair
+        repairButton.text = if (canRepair) {
+            "📝 PERBAIKI TERJEMAHAN DENGAN CHATGPT"
+        } else {
+            "MENUNGGU SEMUA TERJEMAHAN..."
+        }
+        repairButton.alpha = if (canRepair) 1f else 0.55f
+
         // Bangun ulang tampilan hanya jika ada perubahan.
         if (
             records.size == lastRecordCount &&
-            pending == lastPendingCount
+            pending == lastPendingCount &&
+            processingState == lastProcessingState
         ) {
             return
         }
 
         lastRecordCount = records.size
         lastPendingCount = pending
+        lastProcessingState = processingState
         content.removeAllViews()
 
         summary.text = buildString {
@@ -193,6 +245,10 @@ class TranscriptActivity : Activity() {
 
             if (pending > 0) {
                 append("\n$pending potongan audio masih menunggu diproses.")
+            }
+
+            if (processingState != AudioCaptureService.PROCESSING_IDLE) {
+                append("\nPemrosesan audio belum selesai.")
             }
         }
 
@@ -283,6 +339,97 @@ class TranscriptActivity : Activity() {
 
             content.addView(card)
             content.addView(space(10))
+        }
+    }
+
+    private fun repairTranslationWithChatGPT() {
+        val prefs = getSharedPreferences(
+            AudioCaptureService.PREFS,
+            MODE_PRIVATE
+        )
+
+        val processingState = prefs.getString(
+            AudioCaptureService.KEY_PROCESSING_STATE,
+            AudioCaptureService.PROCESSING_IDLE
+        ) ?: AudioCaptureService.PROCESSING_IDLE
+
+        if (
+            processingState != AudioCaptureService.PROCESSING_IDLE ||
+            PersistentAudioStore.pendingCount(this) > 0
+        ) {
+            Toast.makeText(
+                this,
+                "Tunggu sampai seluruh pemrosesan audio selesai.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        val records = PersistentAudioStore.readTranscript(this)
+
+        val translations = records.mapNotNull { record ->
+            record.optString("translated", "")
+                .trim()
+                .takeIf { it.isNotBlank() }
+        }
+
+        if (translations.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Belum ada hasil terjemahan untuk diperbaiki.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val prompt = buildString {
+            append(
+                "Tolong perbaiki dan susun seluruh hasil terjemahan berikut " +
+                "menjadi bahasa Indonesia yang alami, runtut, dan mudah dipahami.\n\n"
+            )
+
+            append("Ketentuan:\n")
+            append("- Pertahankan makna dan maksud pembicara.\n")
+            append("- Perbaiki tata bahasa, ejaan, tanda baca, dan susunan kalimat.\n")
+            append("- Gabungkan potongan terjemahan menjadi paragraf yang saling berhubungan jika konteks memungkinkan.\n")
+            append("- Jangan menambahkan informasi yang tidak ada dalam teks.\n")
+            append("- Jika ada bagian ambigu atau tidak jelas, tandai dan jangan menebak.\n")
+            append("- Keluarkan hasil akhir saja, tanpa penjelasan tambahan.\n\n")
+            append("HASIL TERJEMAHAN:\n\n")
+
+            translations.forEachIndexed { index, text ->
+                append("[Bagian ${index + 1}]\n")
+                append(text)
+                append("\n\n")
+            }
+        }
+
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, prompt)
+            setPackage("com.openai.chatgpt")
+        }
+
+        try {
+            startActivity(sendIntent)
+        } catch (_: ActivityNotFoundException) {
+            val chooserIntent = Intent.createChooser(
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, prompt)
+                },
+                "Kirim terjemahan ke ChatGPT"
+            )
+
+            try {
+                startActivity(chooserIntent)
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this,
+                    "Tidak dapat membuka aplikasi untuk mengirim teks.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 
