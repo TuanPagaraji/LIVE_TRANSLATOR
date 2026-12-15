@@ -11,6 +11,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -48,11 +49,16 @@ class AudioCaptureService : Service() {
 
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "projection_data"
+        const val EXTRA_AUDIO_SOURCE = "audio_source"
+
+        const val SOURCE_MICROPHONE = "MICROPHONE"
+        const val SOURCE_INTERNAL = "INTERNAL"
 
         const val PREFS = "live_translator_audio"
         const val KEY_STATUS = "status"
         const val KEY_LEVEL = "level"
         const val KEY_LANGUAGE = "detected_language"
+        const val KEY_AUDIO_SOURCE = "audio_source"
 
         private const val CHANNEL_ID = "live_translator_capture"
         private const val NOTIFICATION_ID = 1001
@@ -215,7 +221,20 @@ class AudioCaptureService : Service() {
                 }
 
                 try {
-                    startForegroundNotification()
+                    val audioSource = intent.getStringExtra(
+                        EXTRA_AUDIO_SOURCE
+                    ) ?: SOURCE_INTERNAL
+
+                    if (
+                        audioSource != SOURCE_MICROPHONE &&
+                        audioSource != SOURCE_INTERNAL
+                    ) {
+                        throw IllegalStateException(
+                            "Sumber audio tidak dikenal"
+                        )
+                    }
+
+                    startForegroundNotification(audioSource)
 
                     val resultCode = intent.getIntExtra(
                         EXTRA_RESULT_CODE,
@@ -232,13 +251,16 @@ class AudioCaptureService : Service() {
                         intent.getParcelableExtra(EXTRA_DATA)
                     }
 
-                    if (data == null || resultCode != Activity.RESULT_OK) {
+                    if (
+                        audioSource == SOURCE_INTERNAL &&
+                        (data == null || resultCode != Activity.RESULT_OK)
+                    ) {
                         throw IllegalStateException(
                             "Data izin MediaProjection tidak valid"
                         )
                     }
 
-                    startCapture(resultCode, data)
+                    startCapture(resultCode, data, audioSource)
 
                 } catch (e: Exception) {
                     Log.e(TAG, "Gagal memulai layanan", e)
@@ -260,7 +282,7 @@ class AudioCaptureService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startForegroundNotification() {
+    private fun startForegroundNotification(audioSource: String) {
         val manager = getSystemService(
             NotificationManager::class.java
         )
@@ -284,7 +306,11 @@ class AudioCaptureService : Service() {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (audioSource == SOURCE_MICROPHONE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -293,53 +319,69 @@ class AudioCaptureService : Service() {
 
     private fun startCapture(
         resultCode: Int,
-        data: Intent
+        data: Intent?,
+        audioSource: String
     ) {
         try {
-            val manager = getSystemService(
-                MEDIA_PROJECTION_SERVICE
-            ) as MediaProjectionManager
+            val recorderBuilder: AudioRecord.Builder
 
-            val mediaProjection = manager.getMediaProjection(
-                resultCode,
-                data
-            ) ?: throw IllegalStateException(
-                "MediaProjection tidak tersedia"
-            )
+            if (audioSource == SOURCE_MICROPHONE) {
+                recorderBuilder = AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.MIC)
+            } else {
+                val projectionData = data
+                    ?: throw IllegalStateException(
+                        "Data izin MediaProjection tidak tersedia"
+                    )
 
-            projection = mediaProjection
+                val manager = getSystemService(
+                    MEDIA_PROJECTION_SERVICE
+                ) as MediaProjectionManager
 
-            mediaProjection.registerCallback(
-                object : MediaProjection.Callback() {
-                    override fun onStop() {
-                        Log.i(TAG, "MediaProjection dihentikan")
+                val mediaProjection = manager.getMediaProjection(
+                    resultCode,
+                    projectionData
+                ) ?: throw IllegalStateException(
+                    "MediaProjection tidak tersedia"
+                )
 
-                        if (gracefulStopRequested.get()) {
-                            Log.i(TAG, "Callback diabaikan selama graceful shutdown")
-                            return
-                        }
+                projection = mediaProjection
 
-                        if (!running.get()) {
+                mediaProjection.registerCallback(
+                    object : MediaProjection.Callback() {
+                        override fun onStop() {
+                            Log.i(TAG, "MediaProjection dihentikan")
+
+                            if (gracefulStopRequested.get()) {
+                                Log.i(TAG, "Callback diabaikan selama graceful shutdown")
+                                return
+                            }
+
+                            if (!running.get()) {
+                                stopSelf()
+                                return
+                            }
+
+                            stopCapture(
+                                finalStatus = "CAPTURE DIHENTIKAN SISTEM",
+                                stopProjection = false
+                            )
+
                             stopSelf()
-                            return
                         }
+                    },
+                    mainHandler
+                )
 
-                        stopCapture(
-                            finalStatus = "CAPTURE DIHENTIKAN SISTEM",
-                            stopProjection = false
-                        )
+                val config = AudioPlaybackCaptureConfiguration
+                    .Builder(mediaProjection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .build()
 
-                        stopSelf()
-                    }
-                },
-                mainHandler
-            )
-
-            val config = AudioPlaybackCaptureConfiguration
-                .Builder(mediaProjection)
-                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                .build()
+                recorderBuilder = AudioRecord.Builder()
+                    .setAudioPlaybackCaptureConfig(config)
+            }
 
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -361,10 +403,9 @@ class AudioCaptureService : Service() {
 
             val bufferSize = minBuffer * 2
 
-            val recorder = AudioRecord.Builder()
+            val recorder = recorderBuilder
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufferSize)
-                .setAudioPlaybackCaptureConfig(config)
                 .build()
 
             audioRecord = recorder

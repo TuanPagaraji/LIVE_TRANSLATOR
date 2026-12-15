@@ -39,6 +39,11 @@ class MainActivity : Activity() {
     private lateinit var levelText: TextView
     private lateinit var overlayStatusText: TextView
     private lateinit var captureButton: Button
+    private lateinit var microphoneButton: Button
+    private lateinit var internalAudioButton: Button
+
+    private var selectedAudioSource =
+        AudioCaptureService.SOURCE_INTERNAL
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -93,6 +98,12 @@ class MainActivity : Activity() {
 
             updateCaptureButton(currentStatus)
 
+            val sourceButtonsEnabled =
+                !isCaptureActive(currentStatus)
+
+            microphoneButton.isEnabled = sourceButtonsEnabled
+            internalAudioButton.isEnabled = sourceButtonsEnabled
+
             handler.postDelayed(this, 500)
         }
     }
@@ -112,8 +123,74 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun updateAudioSourceButtons() {
+        val micSelected =
+            selectedAudioSource == AudioCaptureService.SOURCE_MICROPHONE
+
+        microphoneButton.background = rounded(
+            if (micSelected) blue else cardBg,
+            13
+        )
+        microphoneButton.setTextColor(
+            if (micSelected) Color.WHITE else dark
+        )
+
+        internalAudioButton.background = rounded(
+            if (!micSelected) blue else cardBg,
+            13
+        )
+        internalAudioButton.setTextColor(
+            if (!micSelected) Color.WHITE else dark
+        )
+    }
+
+    private fun selectAudioSource(source: String) {
+        selectedAudioSource = source
+
+        getSharedPreferences(
+            AudioCaptureService.PREFS,
+            MODE_PRIVATE
+        ).edit()
+            .putString(
+                AudioCaptureService.KEY_AUDIO_SOURCE,
+                source
+            )
+            .apply()
+
+        updateAudioSourceButtons()
+    }
+
+    private fun startMicrophoneCapture() {
+        val serviceIntent = Intent(
+            this,
+            AudioCaptureService::class.java
+        ).apply {
+            action = AudioCaptureService.ACTION_START
+            putExtra(
+                AudioCaptureService.EXTRA_AUDIO_SOURCE,
+                AudioCaptureService.SOURCE_MICROPHONE
+            )
+        }
+
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+
+        statusText.text = "MEMULAI CAPTURE MIKROFON"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        selectedAudioSource = getSharedPreferences(
+            AudioCaptureService.PREFS,
+            MODE_PRIVATE
+        ).getString(
+            AudioCaptureService.KEY_AUDIO_SOURCE,
+            AudioCaptureService.SOURCE_INTERNAL
+        ) ?: AudioCaptureService.SOURCE_INTERNAL
 
         window.statusBarColor = Color.rgb(245, 248, 253)
         window.navigationBarColor = Color.rgb(245, 248, 253)
@@ -246,6 +323,74 @@ class MainActivity : Activity() {
 
         content.addView(statusCard)
         content.addView(space(17))
+
+        // PILIHAN SUMBER AUDIO
+        content.addView(
+            label("SUMBER AUDIO", 13f, dark, true)
+        )
+        content.addView(space(8))
+
+        val sourceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        microphoneButton = button(
+            "🎤  MIKROFON",
+            cardBg,
+            dark
+        )
+
+        internalAudioButton = button(
+            "🔊  AUDIO INTERNAL",
+            cardBg,
+            dark
+        )
+
+        microphoneButton.setOnClickListener {
+            selectAudioSource(
+                AudioCaptureService.SOURCE_MICROPHONE
+            )
+        }
+
+        internalAudioButton.setOnClickListener {
+            selectAudioSource(
+                AudioCaptureService.SOURCE_INTERNAL
+            )
+        }
+
+        sourceRow.addView(
+            microphoneButton,
+            LinearLayout.LayoutParams(
+                0,
+                dp(48),
+                1f
+            ).apply {
+                marginEnd = dp(5)
+            }
+        )
+
+        sourceRow.addView(
+            internalAudioButton,
+            LinearLayout.LayoutParams(
+                0,
+                dp(48),
+                1f
+            ).apply {
+                marginStart = dp(5)
+            }
+        )
+
+        content.addView(
+            sourceRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(48)
+            )
+        )
+
+        content.addView(space(12))
+        updateAudioSourceButtons()
 
         // SATU TOMBOL MULAI / BERHENTI
         captureButton = button(
@@ -530,8 +675,11 @@ class MainActivity : Activity() {
             return
         }
 
-        if (Build.VERSION.SDK_INT < 29) {
-            statusText.text = "MEMERLUKAN ANDROID 10+"
+        if (
+            selectedAudioSource != AudioCaptureService.SOURCE_MICROPHONE &&
+            Build.VERSION.SDK_INT < 29
+        ) {
+            statusText.text = "AUDIO INTERNAL MEMERLUKAN ANDROID 10+"
             return
         }
 
@@ -542,6 +690,14 @@ class MainActivity : Activity() {
                 arrayOf(Manifest.permission.RECORD_AUDIO),
                 100
             )
+            return
+        }
+
+        if (
+            selectedAudioSource ==
+            AudioCaptureService.SOURCE_MICROPHONE
+        ) {
+            startMicrophoneCapture()
             return
         }
 
@@ -580,6 +736,10 @@ class MainActivity : Activity() {
                 putExtra(
                     AudioCaptureService.EXTRA_DATA,
                     data
+                )
+                putExtra(
+                    AudioCaptureService.EXTRA_AUDIO_SOURCE,
+                    AudioCaptureService.SOURCE_INTERNAL
                 )
             }
 
