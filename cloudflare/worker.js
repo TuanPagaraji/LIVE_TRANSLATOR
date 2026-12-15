@@ -20,7 +20,7 @@ function json(data, status = 200) {
             "Content-Type": "application/json; charset=utf-8",
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Translation-Context",
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS"
         }
     });
@@ -304,7 +304,104 @@ const LANGUAGE_CODES = {
     yoruba: "yo"
 };
 
-async function transcribeAudio(audio, env) {
+function readTranslationContext(request) {
+    const encoded = request.headers.get("X-Translation-Context");
+
+    if (
+        !encoded ||
+        encoded.length > 8192 ||
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)
+    ) {
+        return "";
+    }
+
+    try {
+        const binary = atob(encoded);
+        const bytes = Uint8Array.from(
+            binary,
+            character => character.charCodeAt(0)
+        );
+
+        const decoded = new TextDecoder("utf-8", {
+            fatal: true
+        }).decode(bytes);
+
+        const records = JSON.parse(decoded);
+
+        if (!Array.isArray(records)) {
+            return "";
+        }
+
+        const recent = records.slice(-4);
+
+        // Bahasa ditentukan dari transkrip terbaru yang valid.
+        const latest = [...recent].reverse().find(record =>
+            record &&
+            typeof record === "object" &&
+            typeof record.original === "string" &&
+            record.original.trim() &&
+            typeof record.language === "string" &&
+            record.language.trim()
+        );
+
+        if (!latest) {
+            return "";
+        }
+
+        const targetLanguage = normalizeSourceLanguage(
+            latest.language
+        );
+
+        // Bahasa terbaru tidak dikenali: jangan gunakan konteks.
+        if (!targetLanguage) {
+            return "";
+        }
+
+        const selected = [];
+        let remaining = 800;
+
+        for (const record of recent) {
+            if (remaining <= 0) break;
+
+            if (
+                !record ||
+                typeof record !== "object" ||
+                typeof record.original !== "string" ||
+                typeof record.language !== "string"
+            ) {
+                continue;
+            }
+
+            const recordLanguage = normalizeSourceLanguage(
+                record.language
+            );
+
+            if (recordLanguage !== targetLanguage) {
+                continue;
+            }
+
+            const original = record.original
+                .replace(/[\u0000-\u001F\u007F]/g, " ")
+                .replace(/\s+/g, " ")
+                .trim();
+
+            if (!original) continue;
+
+            const text = original.slice(0, remaining);
+
+            if (!text) continue;
+
+            selected.push(text);
+            remaining -= text.length;
+        }
+
+        return selected.join(" ").trim();
+    } catch {
+        return "";
+    }
+}
+
+async function transcribeAudio(audio, env, initialPrompt = "") {
     let result;
 
     try {
@@ -314,7 +411,10 @@ async function transcribeAudio(audio, env) {
                 audio: base64FromBytes(audio),
                 task: "transcribe",
                 vad_filter: true,
-                condition_on_previous_text: false
+                condition_on_previous_text: false,
+                ...(initialPrompt
+                    ? { initial_prompt: initialPrompt }
+                    : {})
             }
         );
     } catch (error) {
@@ -394,7 +494,7 @@ function corsPreflight() {
         status: 204,
         headers: {
             "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Translation-Context",
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Max-Age": "86400"
         }
@@ -465,9 +565,14 @@ export default {
             if (path === "/transcribe" || path === "/process") {
                 const audio = await readAudio(request);
 
+                const initialPrompt = path === "/process"
+                    ? readTranslationContext(request)
+                    : "";
+
                 const transcription = await transcribeAudio(
                     audio,
-                    env
+                    env,
+                    initialPrompt
                 );
 
                 if (!transcription.text) {

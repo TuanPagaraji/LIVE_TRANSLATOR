@@ -169,6 +169,156 @@ test("Audio Base64 berhasil diproses dan diterjemahkan", async () => {
     assert.equal(calls.length, 2);
 });
 
+
+test("Konteks percakapan diteruskan ke Whisper", async () => {
+    const { env, calls } = mockEnv();
+
+    const context = Buffer.from(
+        JSON.stringify([
+            {
+                language: "en",
+                original: "We are discussing the delivery schedule."
+            }
+        ]),
+        "utf8"
+    ).toString("base64");
+
+    const response = await worker.fetch(
+        request("/process", {
+            headers: {
+                "Content-Type": "application/json",
+                "X-Translation-Context": context
+            },
+            body: JSON.stringify({ audio: "AQIDBA==" })
+        }),
+        env
+    );
+
+    const body = await readJson(response);
+
+    assert.equal(response.status, 200);
+    assert.equal(body.original, "Hello world");
+    assert.equal(body.translated, "Halo dunia");
+    assert.equal(
+        calls[0].input.initial_prompt,
+        "We are discussing the delivery schedule."
+    );
+    assert.equal(calls.length, 2);
+});
+
+test("Konteks bahasa campuran hanya memakai bahasa terbaru", async () => {
+    const { env, calls } = mockEnv();
+
+    const context = Buffer.from(
+        JSON.stringify([
+            { language: "en", original: "Earlier English." },
+            { language: "id", original: "Selamat pagi." },
+            { language: "en", original: "Another English sentence." },
+            { language: "id", original: "Apa kabar?" }
+        ]),
+        "utf8"
+    ).toString("base64");
+
+    const response = await worker.fetch(
+        request("/process", {
+            headers: {
+                "Content-Type": "application/json",
+                "X-Translation-Context": context
+            },
+            body: JSON.stringify({ audio: "AQIDBA==" })
+        }),
+        env
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(
+        calls[0].input.initial_prompt,
+        "Selamat pagi. Apa kabar?"
+    );
+});
+
+test("Bahasa konteks terbaru yang tidak dikenal diabaikan", async () => {
+    const { env, calls } = mockEnv();
+
+    const context = Buffer.from(
+        JSON.stringify([
+            { language: "en", original: "Previous English." },
+            { language: "unknown-language", original: "Unknown language text." }
+        ]),
+        "utf8"
+    ).toString("base64");
+
+    const response = await worker.fetch(
+        request("/process", {
+            headers: {
+                "Content-Type": "application/json",
+                "X-Translation-Context": context
+            },
+            body: JSON.stringify({ audio: "AQIDBA==" })
+        }),
+        env
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(
+        Object.hasOwn(calls[0].input, "initial_prompt"),
+        false
+    );
+});
+
+test("Konteks Base64 rusak diabaikan dengan aman", async () => {
+    const { env, calls } = mockEnv();
+
+    const response = await worker.fetch(
+        request("/process", {
+            headers: {
+                "Content-Type": "application/json",
+                "X-Translation-Context": "%%%INVALID%%%"
+            },
+            body: JSON.stringify({ audio: "AQIDBA==" })
+        }),
+        env
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(calls.length, 2);
+    assert.equal(
+        Object.hasOwn(calls[0].input, "initial_prompt"),
+        false
+    );
+});
+
+test("Endpoint transcribe tidak menggunakan konteks percakapan", async () => {
+    const { env, calls } = mockEnv();
+
+    const context = Buffer.from(
+        JSON.stringify([
+            {
+                language: "en",
+                original: "Previous conversation."
+            }
+        ]),
+        "utf8"
+    ).toString("base64");
+
+    const response = await worker.fetch(
+        request("/transcribe", {
+            headers: {
+                "Content-Type": "application/json",
+                "X-Translation-Context": context
+            },
+            body: JSON.stringify({ audio: "AQIDBA==" })
+        }),
+        env
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(
+        Object.hasOwn(calls[0].input, "initial_prompt"),
+        false
+    );
+});
+
 test("Endpoint transcribe berhasil", async () => {
     const { env } = mockEnv();
 
