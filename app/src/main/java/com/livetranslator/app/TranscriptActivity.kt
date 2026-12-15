@@ -213,18 +213,18 @@ class TranscriptActivity : Activity() {
             it.optString("translated", "").isNotBlank()
         }
 
-        val canRepair =
-            processingState == AudioCaptureService.PROCESSING_IDLE &&
-            pending == 0 &&
-            hasTranslation
+        val readyPairCount = records.count { record ->
+            record.optString("original", "").isNotBlank() &&
+            record.optString("translated", "").isNotBlank()
+        }
 
-        repairButton.isEnabled = canRepair
-        repairButton.text = if (canRepair) {
+        repairButton.isEnabled = readyPairCount > 0
+        repairButton.text = if (readyPairCount > 0) {
             "📝 PERBAIKI TERJEMAHAN DENGAN CHATGPT"
         } else {
-            "MENUNGGU SEMUA TERJEMAHAN..."
+            "MENUNGGU PASANGAN TEKS ASLI DAN TERJEMAHAN..."
         }
-        repairButton.alpha = if (canRepair) 1f else 0.55f
+        repairButton.alpha = if (readyPairCount > 0) 1f else 0.55f
 
         // Bangun ulang tampilan hanya jika ada perubahan.
         if (
@@ -343,40 +343,32 @@ class TranscriptActivity : Activity() {
     }
 
     private fun repairTranslationWithChatGPT() {
-        val prefs = getSharedPreferences(
-            AudioCaptureService.PREFS,
-            MODE_PRIVATE
-        )
 
-        val processingState = prefs.getString(
-            AudioCaptureService.KEY_PROCESSING_STATE,
-            AudioCaptureService.PROCESSING_IDLE
-        ) ?: AudioCaptureService.PROCESSING_IDLE
-
-        if (
-            processingState != AudioCaptureService.PROCESSING_IDLE ||
-            PersistentAudioStore.pendingCount(this) > 0
-        ) {
-            Toast.makeText(
-                this,
-                "Tunggu sampai seluruh pemrosesan audio selesai.",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-
+        // Ambil snapshot transkrip yang sudah tersimpan.
+        // Tidak menunggu rekaman atau antrean audio selesai.
         val records = PersistentAudioStore.readTranscript(this)
 
-        val translations = records.mapNotNull { record ->
-            record.optString("translated", "")
-                .trim()
-                .takeIf { it.isNotBlank() }
+        // Hanya kirim pasangan teks asli dan terjemahan
+        // yang keduanya sudah tersedia.
+        val pairedRecords = records.mapNotNull { record ->
+            val original = record.optString("original", "").trim()
+            val translated = record.optString("translated", "").trim()
+
+            if (original.isBlank() || translated.isBlank()) {
+                null
+            } else {
+                Triple(
+                    record.optString("language", ""),
+                    original,
+                    translated
+                )
+            }
         }
 
-        if (translations.isEmpty()) {
+        if (pairedRecords.isEmpty()) {
             Toast.makeText(
                 this,
-                "Belum ada hasil terjemahan untuk diperbaiki.",
+                "Belum ada pasangan teks asli dan terjemahan yang siap.",
                 Toast.LENGTH_SHORT
             ).show()
             return
@@ -384,22 +376,39 @@ class TranscriptActivity : Activity() {
 
         val prompt = buildString {
             append(
-                "Tolong perbaiki dan susun seluruh hasil terjemahan berikut " +
-                "menjadi bahasa Indonesia yang alami, runtut, dan mudah dipahami.\n\n"
+                "Tolong bandingkan teks asli dan hasil terjemahannya " +
+                "pada setiap bagian berikut. Kemudian sempurnakan " +
+                "seluruh hasilnya menjadi bahasa Indonesia yang alami, " +
+                "akurat, runtut, dan mudah dipahami.\n\n"
             )
 
-            append("Ketentuan:\n")
-            append("- Pertahankan makna dan maksud pembicara.\n")
-            append("- Perbaiki tata bahasa, ejaan, tanda baca, dan susunan kalimat.\n")
-            append("- Gabungkan potongan terjemahan menjadi paragraf yang saling berhubungan jika konteks memungkinkan.\n")
-            append("- Jangan menambahkan informasi yang tidak ada dalam teks.\n")
-            append("- Jika ada bagian ambigu atau tidak jelas, tandai dan jangan menebak.\n")
-            append("- Keluarkan hasil akhir saja, tanpa penjelasan tambahan.\n\n")
-            append("HASIL TERJEMAHAN:\n\n")
+            append("KETENTUAN:\n")
+            append("- Gunakan teks asli untuk memeriksa ketepatan makna terjemahan.\n")
+            append("- Pertahankan maksud dan konteks pembicara.\n")
+            append("- Perbaiki kesalahan penerjemahan, tata bahasa, ejaan, dan tanda baca.\n")
+            append("- Gabungkan potongan menjadi paragraf yang saling berhubungan jika konteks memungkinkan.\n")
+            append("- Jangan menambahkan informasi yang tidak terdapat dalam sumber.\n")
+            append("- Jika teks asli tidak jelas atau rusak, tandai bagian tersebut dan jangan menebak.\n")
+            append("- Jangan menghilangkan informasi penting dari teks asli.\n")
+            append("- Keluarkan hasil akhir saja tanpa penjelasan tambahan.\n\n")
 
-            translations.forEachIndexed { index, text ->
-                append("[Bagian ${index + 1}]\n")
-                append(text)
+            append("DATA BAHASA ASLI DAN TERJEMAHAN:\n\n")
+
+            pairedRecords.forEachIndexed { index, item ->
+                val (language, original, translated) = item
+
+                append("BAGIAN ${index + 1}\n")
+
+                if (language.isNotBlank() && language != "unknown") {
+                    append("Bahasa sumber: $language\n")
+                }
+
+                append("TEKS ASLI:\n")
+                append(original)
+                append("\n")
+
+                append("HASIL TERJEMAHAN INDONESIA:\n")
+                append(translated)
                 append("\n\n")
             }
         }
@@ -418,12 +427,12 @@ class TranscriptActivity : Activity() {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, prompt)
                 },
-                "Kirim terjemahan ke ChatGPT"
+                "Kirim pasangan teks ke ChatGPT"
             )
 
             try {
                 startActivity(chooserIntent)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 Toast.makeText(
                     this,
                     "Tidak dapat membuka aplikasi untuk mengirim teks.",
